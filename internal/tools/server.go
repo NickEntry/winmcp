@@ -1,0 +1,1051 @@
+// Package tools implements the MCP tool surface.
+//
+// Two rules run through every file here:
+//
+//  1. A write tool asks [safety.State.BeforeWrite] first and does nothing if the
+//     stop is engaged. Read-only tools do not, so a person can still see where
+//     the AI got to.
+//  2. The only resume path is a hotkey. The tool that looks like it resumes
+//     reports why it will not.
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image/png"
+	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"winmcp/internal/coord"
+	"winmcp/internal/keyboard"
+	"winmcp/internal/keyspec"
+	"winmcp/internal/platform"
+	"winmcp/internal/safety"
+)
+
+// Defaults for the screenshot tool. 1280 is where vision models are accurate:
+// above it the token cost grows faster than the accuracy, below it small UI text
+// stops being legible.
+const (
+	DefaultMaxEdge = 1280
+	// MaxTextChunk is how many characters are typed before the stop is checked
+	// again. The plan asks for "the next SendInput call" as the interruption
+	// granularity, so a long string is split rather than sent as one call.
+	MaxTextChunk = 64
+)
+
+// Settings is what the tool layer needs from the live configuration. It is an
+// interface rather than a struct so the tools do not depend on the config package
+// and a test can hand them fixed values.
+type Settings interface {
+	// Values returns the current settings snapshot.
+	Values() SettingsSnapshot
+	// ReservedForSynthesis reports whether a chord is an emergency chord that a
+	// tool must not synthesise, and which one.
+	ReservedForSynthesis(c keyspec.Chord) (role string, reserved bool)
+	// CurrentBindings returns the chords actually registered, for reporting.
+	CurrentBindings() (stop, resume string)
+}
+
+// SettingsSnapshot mirrors manager.Settings without importing it.
+type SettingsSnapshot struct {
+	StopHotkey   string
+	ResumeHotkey string
+	Downscale    int
+	Backend      string
+	MonitorIndex int
+}
+
+// Server is the tool surface: the platform backend, the stop state, and the
+// action log.
+type Server struct {
+	Desktop platform.Desktop
+	State   *safety.State
+	// Config is the live settings. It may be nil, in which case the compiled-in
+	// defaults are used.
+	Config Settings
+
+	// Logf receives one line per action. It is never given typed text.
+	Logf func(format string, args ...any)
+
+	// held tracks keys currently down; heldOnce keeps it constructible on demand.
+	held     *keyboard.Registry
+	heldOnce sync.Once
+
+	// script / lastScript are the running job and the most recent finished one. Only one
+	// script may run at a time: two scripts driving one pointer is a race, not
+	// concurrency.
+	// altTab remembers whether this server is the one holding Alt for the switcher.
+	altTab altTabState
+
+	scriptMu sync.Mutex
+	script   *job
+	// history keeps the most recent finished jobs, so "how did that one end" is still
+	// answerable after the next script has run. Bounded: a long session should not grow
+	// an unbounded list of completed work.
+	history []*job
+
+	mu sync.Mutex
+	// plans caches the last plan per monitor so a mouse call can be given model
+	// coordinates even if the caller lost the screenshot metadata.
+	plans map[int]coord.Plan
+	last  coord.Plan
+	have  bool
+}
+
+// New builds a server.
+func New(d platform.Desktop, st *safety.State) *Server {
+	return &Server{
+		Desktop: d,
+		State:   st,
+		Logf:    func(string, ...any) {},
+		plans:   map[int]coord.Plan{},
+	}
+}
+
+// settings returns the current snapshot, or the compiled-in defaults.
+func (s *Server) settings() SettingsSnapshot {
+	if s.Config == nil {
+		return SettingsSnapshot{
+			StopHotkey:   "Ctrl+Alt+Pause",
+			ResumeHotkey: "Ctrl+Alt+Home",
+			Downscale:    DefaultMaxEdge,
+			Backend:      "auto",
+			MonitorIndex: -1,
+		}
+	}
+	return s.Config.Values()
+}
+
+// defaultStopChord and defaultResumeChord mirror the compiled-in defaults. They
+// are duplicated here as parsed chords rather than read from the config package so
+// the refusal still holds when no config is wired in — a mis-built main must fail
+// closed, not open.
+var (
+	defaultStopChord   = mustParse("ctrl+alt+pause")
+	defaultResumeChord = mustParse("ctrl+alt+home")
+)
+
+func mustParse(s string) keyspec.Chord {
+	c, err := keyspec.Parse(s)
+	if err != nil {
+		panic("tools: built-in chord " + s + " does not parse: " + err.Error())
+	}
+	return c
+}
+
+// isReserved reports whether a chord is an emergency chord that must not be
+// synthesised, using the live settings when there are any and the built-in
+// defaults otherwise.
+func (s *Server) isReserved(c keyspec.Chord) (string, bool) {
+	if s.Config != nil {
+		return s.Config.ReservedForSynthesis(c)
+	}
+	if c.VK == defaultStopChord.VK && c.Mods == defaultStopChord.Mods {
+		return "stop", true
+	}
+	if c.VK == defaultResumeChord.VK && c.Mods == defaultResumeChord.Mods {
+		return "resume", true
+	}
+	return "", false
+}
+
+// bindings reports the chords to name in a refusal or a status block.
+func (s *Server) bindings() (stop, resume string) {
+	if s.Config == nil {
+		return "Ctrl+Alt+Pause", "Ctrl+Alt+Home"
+	}
+	return s.Config.CurrentBindings()
+}
+
+// Register adds every tool to the MCP server.
+//
+// The descriptions are long on purpose and are written in Chinese because the person
+// operating this reads them. Each one answers four questions a model actually needs
+// before calling — what it does, which parameters exist and what they change, what
+// comes back, and what has already gone wrong for someone else — because every one of
+// these cost a debugging session to learn.
+func (s *Server) Register(srv *mcp.Server) {
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "screenshot",
+		Title: "截图",
+		Description: `截一块屏，返回 PNG 图像块 + 一行文字摘要。
+
+参数（全部可选）：
+- monitor_index：显示器序号，先调 list_monitors 看；省略=主屏。
+- downscale：返回图的最长边像素，默认 1280，0=原生分辨率。视觉模型在 1280 附近最准也最省。
+- backend："auto"（默认）| "dxgi" | "gdi"。auto 先试 DXGI，拿到空帧自动改用 GDI。
+- show_cursor：把光标画进图里（强制走 gdi）。截图默认不含光标，要确认指针到底在哪只能用这个。
+- grid：叠加带数字的坐标网格。准备点击时强烈建议打开，线旁的数字就是像素坐标。
+
+返回：
+1. 一个 image/png 内容块。
+2. 一行文字摘要：本图 WxH（坐标系就是它）· 屏幕 WxH 物理像素 · scale · 后端 · 显示器。
+3. 可能还有一行后端说明，或一条 WARNING（说明这一帧可能没有内容）。
+
+必读的坑：
+- 图上的像素坐标就是鼠标工具要的坐标，原样传回去，不要自己换算。
+- 你的客户端很可能把这张图缩放了再给你看。你按看到的样子估出来的坐标，属于那个显示尺寸，不是图像真实像素——这是这类工具最常见的错点，会让点击整体偏移。要确凿数字就用 grid=true。
+- 客户端也可能压缩分辨率。以上面摘要里的「本图 WxH」为准，那是唯一的权威尺寸。
+- 如果你有办法用程序量像素（写脚本、调工具、查 DOM），就不要靠眼睛估坐标。缩放渲染下视觉估计会系统性偏移，而且看起来完全合理——这是这类操作最容易出、也最难发现的一种错。
+- 整帧一个颜色 = 抓取没抓到内容（某些全屏独占、UAC 安全桌面、锁屏）。别照它点。
+- 全屏游戏 DXGI 会返回纯黑，auto 会自动回退 GDI，摘要里会写明 fell back to gdi。
+- 急停进行中仍然可用（只读）。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.Screenshot)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "list_monitors",
+		Title: "显示器列表",
+		Description: `列出所有显示器：序号、位置、物理像素尺寸、DPI 缩放、工作区。
+
+参数：无。
+
+返回：{count, monitors[]}，每项含 index、name、x、y、pixel_width、pixel_height、dpi、scale、primary、work_*。
+
+用途：多屏时先调它，确认要截哪一块，把 index 传给 screenshot 的 monitor_index。
+注意：pixel_width/pixel_height 是物理像素，截图不缩放时的尺寸就是它。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.ListMonitors)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "get_cursor",
+		Title: "读光标位置",
+		Description: `读指针当前位置，同时给物理像素和上一张截图的坐标。
+
+参数：无。
+
+返回：x、y（物理像素）；有截图时还带 model_x、model_y（同上一点在截图像素里的位置）。
+
+用途：验证上一次 mouse_move 到底落在哪；或者拿当前指针位置换算成截图坐标再算偏移。
+
+必读的坑：
+- 这是「系统认为」的指针。全屏游戏用 Raw Input 自己处理指针时，画面上的箭头可能和这个值对不上。
+- 想确认画面上指针在哪儿，用 screenshot(show_cursor=true)，不要只看这个数。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.GetCursor)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_move",
+		Title: "移动鼠标",
+		Description: `把指针移到一点。
+
+参数：
+- x、y（必填）：坐标。
+- coord_space（可选）："model"（默认）= 上一张截图的像素坐标；"screen" = 物理屏幕像素。
+- monitor_index（可选）：按哪块屏的截图坐标系算；省略=最后一张截图那块。
+
+返回：screen_x、screen_y（实际落到的物理像素）、target（当前前台窗口，确认发给了谁）。
+
+必读的坑：
+- 还没截过图就用 model 坐标会报错——先 screenshot，或者直接给 coord_space="screen"。
+- 服务端没有以管理员运行、而目标窗口是提权进程时，Windows 会静默丢弃注入的输入：工具报成功，指针却纹丝不动。先看 capabilities.input.elevation。
+- 指针不动还有另一种可能：全屏游戏接管了鼠标，系统光标被钉住。
+- 急停进行中被拒绝，返回 emergency_stopped。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.MouseMove)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_click",
+		Title: "点击鼠标",
+		Description: `移到一点并点击。
+
+参数：
+- x、y（必填）：坐标，规则同 mouse_move。
+- button（可选）："left"（默认）| "right" | "middle"。
+- clicks（可选）：1（默认）| 2 双击 | 3 三击。
+- coord_space（可选）："model"（默认）| "screen"。
+- monitor_index（可选）：同 mouse_move。
+
+返回：screen_x、screen_y、button、clicks、target。
+
+必读的坑（按出现频率排）：
+1. 坐标估错。图被客户端缩放过，你按看到的尺寸估的坐标会整体偏移。用 screenshot(grid=true) 拿真数字。
+2. 服务端未提权而目标是提权窗口 → 输入被静默丢弃，工具报成功但什么也没发生。看 capabilities.input.elevation。
+3. 全屏独占游戏可能完全不接受注入的绝对指针点击，只认真实硬件。
+4. 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.MouseClick)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_drag",
+		Title: "拖拽",
+		Description: `在一点按下，分步移到另一点，松开。
+
+参数：
+- from_x、from_y、to_x、to_y（必填）：起止坐标，规则同 mouse_move。
+- button（可选）："left"（默认）| "right" | "middle"。
+- coord_space（可选）："model"（默认）| "screen"。
+- monitor_index（可选）。
+
+返回：from_screen_x/y、to_screen_x/y、button、target。
+
+说明：中间是分步移动的，不能省。一步跳到终点在很多程序里会被当成「点一下 + 一个游离的松开」，不是拖拽。
+坑：同 mouse_click 的前三条。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.MouseDrag)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_scroll",
+		Title: "滚轮",
+		Description: `移到一点并滚轮。
+
+参数：
+- x、y（必填）：坐标，规则同 mouse_move。
+- delta（必填）：格数。正数向上（远离你），负数向下。±1..±20 是有用范围，0 会被拒绝。
+- coord_space（可选）、monitor_index（可选）。
+
+返回：screen_x、screen_y、delta、target。
+
+坑：同 mouse_click 的前三条；另外滚轮在部分全屏游戏里被忽略。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.MouseScroll)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "type_text",
+		Title: "输入文本",
+		Description: `把一段字符串当 Unicode 字符打进当前有焦点的窗口。
+
+参数：
+- text（必填）：要打的字符串。任意文字都行，中文、emoji 都可以，不依赖键盘布局。
+
+返回：chars（字符数）、chunks（分块数）、target（前台窗口）。
+
+说明：
+- 用的是 KEYEVENTF_UNICODE，直接送字符本身，不走键盘布局，所以换输入法也不影响。
+- 长文本按 64 字符分块发送，每块前重查一次急停，所以急停能打断长输入。
+- 不会记录你打了什么，日志里只有长度。
+
+必读的坑：
+- 先确认焦点在正确的输入框上（先用 mouse_click 点一下），否则文字会打进别处。
+- 服务端未提权而目标是提权窗口 → 静默丢弃，同 mouse_click。
+- 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.TypeText)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "press_key",
+		Title: "按键组合",
+		Description: `按一个组合键。
+
+参数：
+- key（必填）：一个组合，如 "ctrl+shift+esc"、"alt+f4"、"enter"、"win+r"。一次一个组合，连打用 type_text。
+
+返回：key（规范化后的写法）、target。
+
+必读的坑：
+- 急停按键被这里拒绝，不能合成。原因：系统对注入输入同样会触发全局热键，允许合成等于允许 AI 自己解开急停。被拒时返回错误并说明是哪个键。
+- 服务端未提权而目标是提权窗口 → 静默丢弃。
+- 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.PressKey)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "key_down",
+		Title: "按住按键",
+		Description: `把一个组合键按住不放，直到 key_up、脚本结束，或急停触发。
+
+参数：
+- key（必填）：一个组合，如 "w"、"shift+w"、"ctrl"。按住期间它一直处于按下状态。
+
+返回：key（规范化写法）、already_held（之前是否已经按着）、held_now（当前所有按住的键）、target。
+
+用途：游戏里走路、加速、持续瞄准这类需要「按住一段时间」的操作。press_key 是一次性按下再抬起，做不到这个。
+
+必读的坑：
+- 按住的键是服务端的状态。**急停触发时会自动全部松开**，所以不存在「按了急停但 W 还按着、角色一直走」这种情况。
+- 断线、进程退出也会松开。但如果进程被强杀，键可能留在按下状态，用 keys_held 查，用 key_up 或 emergency_status 确认。
+- 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.KeyDown)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "key_up",
+		Title: "松开按键",
+		Description: `松开一个之前按住的组合键。
+
+参数：
+- key（必填）：要松开的组合，写法和按住时一致。
+
+返回：key、was_held（之前确实按着吗）、held_now（还剩哪些按着）、target。
+
+说明：**急停进行中也允许调用**。松开是安全方向，拦住它会让键卡在按下状态，而那正是最不该发生的时候。
+提示：如果 was_held=false，说明服务端没记录它按着——可能是进程重启过。这时仍然会发送松开事件，宁可多松一次。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.KeyUp)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "keys_held",
+		Title: "当前按住的键",
+		Description: `列出此刻所有被按住不放的键，以及各按了多久。
+
+参数：无。
+
+返回：{count, held[{key, held_for_sec}]}。
+
+用途：按过急停之后，第一件要确认的就是「还有没有键按着」。急停会自动松开，但进程被强杀之类的情况查不到就只能靠这个。
+注意：只读，急停期间也能用。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.KeysHeld)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "alt_tab",
+		Title: "Alt+Tab 切换窗口",
+		Description: `像人一样用 Alt+Tab 切窗口：按住 Alt、按 Tab 唤出切换器、停下来看、再决定按几次、最后松 Alt。
+
+参数：
+- action（必填）：
+  - "open"：按住 Alt 并按一次 Tab，切换器出现。**Alt 不放**。
+  - "next"：在 Alt 仍按住时再按 Tab，往后走几格。
+  - "commit"：松开 Alt，真正切过去。
+  - "cancel"：按 Esc 取消，再松开 Alt。
+- times（可选，只对 open/next 有效）：本次按几次 Tab，默认 1。
+
+返回：action、tabs_total（累计按了几次）、alt_held（Alt 是否还按着）、front_window（当前前台窗口）、next_step（建议下一步做什么）。
+
+为什么拆成多次调用：切换器只在 Alt 按住时显示。一次调用里做完整套，等于盲选上一个窗口，模型没有任何机会瞄准。
+
+典型用法：
+1. alt_tab(action="open")
+2. screenshot 看高亮的是哪个窗口
+3. 不是想要的 → alt_tab(action="next", times=2)
+4. 再截图确认 → alt_tab(action="commit")
+
+必读的坑：
+- **Win+Tab 在这个环境里用的人少，优先用这个工具**，行为更贴近大多数人的习惯。
+- Alt 按住期间所有按键都会变成组合键，别在外面滥用。急停会自动松开 Alt，不会把它卡在按下状态。
+- commit / cancel 在急停期间也允许调用——松手是安全方向。
+- 没 open 就 next/commit 会报错，因为 Alt 没按着，Tab 只会移动窗口内的焦点。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.AltTab)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_run",
+		Title: "运行脚本",
+		Description: `一次提交一串动作，后台执行。
+
+参数：
+- steps（必填）：动作数组，每项有 op 和各自的字段。支持的 op：
+  - move{x,y}、click{x,y,button?,clicks?}、drag{x,y,to_x,to_y,button?}、scroll{x,y,delta}
+  - type{text}、key{key,times?}、key_down{key}、key_up{key}、wait{ms}
+- name（可选）：给这个脚本起个名字，出现在状态和日志里。
+
+返回：立即返回 {id, total, state:"running"}，脚本在后台跑。
+
+坐标：脚本里的 x/y 一律是**物理屏幕像素**，不是截图像素。脚本要可重复，就不能依赖某次截图的缩放。
+
+为什么立刻返回：带 1 秒 wait 的脚本会让调用阻塞 1 秒，期间什么也不告诉你。用 script_status 看进度，script_abort 停下。
+
+必读的坑：
+- **同一时间只允许一个脚本**。两个脚本抢一个指针不是并发，是没人赢的竞争。
+- 每一步执行前都重查急停，所以急停能在脚本中途生效；重复按键（times）之间也查。
+- 校验在开跑之前一次做完：第 9 步才失败的话，前 8 步已经把机器动过了。
+- 脚本里 key_down 按住的键会进同一个登记表，急停和中止都会松开。
+- 脚本里同样不许合成急停按键。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.ScriptRun)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_status",
+		Title: "脚本进度",
+		Description: `查脚本跑到哪了，或者上一个脚本是怎么结束的。
+
+参数：
+- id（可选）：脚本 id；省略=最近的那一个。
+
+返回：{id, name, state, step, total, current_op, elapsed_ms, log[], error?}。
+state 取值：running | done | failed | aborted。
+
+说明：日志只保留最近 50 条，type 步骤只记字符数不记内容。只读，急停期间也能用。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.ScriptStatus)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_abort",
+		Title: "中止脚本",
+		Description: `停掉正在运行的脚本。
+
+参数：
+- id（可选）：要停的脚本 id；省略=当前那个。
+
+返回：{id, stopped, released_keys[], state}。
+
+说明：中止会松掉脚本按住的所有键——脚本死了却留着 W 按着，那不叫停下来，那叫把机器留在半路。
+**急停期间也允许调用**：中止是安全方向，按了急停的人不该再等着脚本自己跑完。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.ScriptAbort)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "emergency_status",
+		Title: "急停状态",
+		Description: `查急停是否生效、绑的是哪两个键、发生过几次。
+
+参数：无。
+
+返回：stopped、hotkey（急停键）、resume_hotkey（解除键）、since、source、stops、resumes、how_to_resume。
+
+说明：只读，急停期间也能用——这样人能看到 AI 停在哪一步。
+注意：stopped=true 时所有写操作（鼠标、键盘）都会被拒绝并返回 emergency_stopped，只有截图和只读工具还能用。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.EmergencyStatus)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "emergency_resume",
+		Title: "解除急停（永远拒绝）",
+		Description: `永远返回错误，不解开急停。
+
+参数：无。
+
+返回：一定是一个错误，说明急停只能由人解除。
+
+为什么存在：如果 AI 能自己解开急停，那急停在「AI 做错事」这个唯一的场景里就是无效的。这个工具存在的意义是把拒绝说清楚，避免反复重试。
+正确的解除方式：人在键盘上按解除键，或者在控制面板点「解除急停」。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.EmergencyResume)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "capabilities",
+		Title: "能力声明",
+		Description: `机器可读的能力声明。在断定某个操作坏了之前，先读它。
+
+参数：无。
+
+返回：
+- elevated：本进程是否以管理员运行。
+- capture：用的哪个捕获 API、回退是什么、有没有装钩子（永远 false）、有没有注入别的进程（false）、说明。
+- input.elevation：能不能操作提权窗口，以及 UIPI 的说明。
+- hotkey：急停/解除的键、用的什么机制、AI 能不能解除（永远 false）。
+- limits：能不能拍 UAC 安全桌面（不能）、能不能拍全屏应用（gdi-fallback）、有没有元素树、录不录像、支不支持多机。
+- emergency：当前是否已急停，哪些工具被拒、哪些还能用、中断粒度。
+- tools / read_only_tools：工具清单。
+
+两个静默失败都写在这里：
+1. elevated=false 时，点击和按键对提权窗口无效，而且不会报错。
+2. 全屏游戏下 DXGI 返回空帧，要靠 gdi 回退。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.Capabilities)
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// ---- screenshot ----
+
+// ScreenshotIn are the parameters of the screenshot tool.
+type ScreenshotIn struct {
+	MonitorIndex *int   `json:"monitor_index,omitempty" jsonschema:"which display to capture, from list_monitors; omit for the primary"`
+	Downscale    *int   `json:"downscale,omitempty" jsonschema:"longest edge of the returned image in pixels; omit for 1280, which is where vision models are most accurate; 0 keeps native size"`
+	Backend      string `json:"backend,omitempty" jsonschema:"capture route: \"auto\" (default), \"dxgi\" (Desktop Duplication) or \"gdi\" (BitBlt); auto falls back to gdi when duplication is unavailable"`
+	ShowCursor   bool   `json:"show_cursor,omitempty" jsonschema:"draw the pointer into the image; forces gdi. Use it to check where the pointer really is, since a capture without it never contains the cursor even when it sits on screen"`
+	Grid         bool   `json:"grid,omitempty" jsonschema:"overlay a labelled coordinate grid at a readable spacing. Use it when you are about to click something: the label on a line is that pixel coordinate, whatever size your client renders the picture at"`
+}
+
+// ScreenshotOut is the text block returned next to the image.
+type ScreenshotOut struct {
+	Monitor      string  `json:"monitor"`
+	MonitorIndex int     `json:"monitor_index"`
+	Backend      string  `json:"backend"`
+	BackendNote  string  `json:"backend_note,omitempty"`
+	ImageWidth   int     `json:"image_width"`
+	ImageHeight  int     `json:"image_height"`
+	NativeWidth  int     `json:"native_width"`
+	NativeHeight int     `json:"native_height"`
+	Scale        float64 `json:"scale"`
+	ScreenX      int     `json:"screen_x"`
+	ScreenY      int     `json:"screen_y"`
+	ScreenWidth  int     `json:"screen_width"`
+	ScreenHeight int     `json:"screen_height"`
+	CapturedAt   string  `json:"captured_at"`
+	// CoordSpace restates the contract so a model that reads only this block
+	// still knows what to do with the numbers.
+	CoordSpace string `json:"coord_space"`
+	// Warning is set when the frame looked like a failed capture.
+	Warning string `json:"warning,omitempty"`
+}
+
+// Screenshot captures a display and returns it as an image content block.
+func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in ScreenshotIn) (*mcp.CallToolResult, ScreenshotOut, error) {
+	idx := -1
+	if in.MonitorIndex != nil {
+		idx = *in.MonitorIndex
+	}
+	cfg := s.settings()
+	maxEdge := cfg.Downscale
+	if in.Downscale != nil {
+		maxEdge = *in.Downscale
+	}
+	backend := in.Backend
+	if backend == "" {
+		backend = cfg.Backend
+	}
+	if in.MonitorIndex == nil && cfg.MonitorIndex >= 0 {
+		// Only a non-negative configured index is a default; -1 means "the
+		// primary", which is what an omitted argument already does.
+		idx = cfg.MonitorIndex
+	}
+	if maxEdge < 0 {
+		return nil, ScreenshotOut{}, fmt.Errorf("downscale=%d is negative; pass 0 for native size or a positive longest edge", maxEdge)
+	}
+
+	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
+		MonitorIndex: idx,
+		MaxEdge:      maxEdge,
+		Backend:      backend,
+		ShowCursor:   in.ShowCursor,
+		Grid:         in.Grid,
+	})
+	if err != nil {
+		return nil, ScreenshotOut{}, err
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, shot.Image); err != nil {
+		return nil, ScreenshotOut{}, fmt.Errorf("encoding the screenshot as PNG: %w", err)
+	}
+
+	s.rememberPlan(shot.Plan)
+
+	out := ScreenshotOut{
+		Monitor:      shot.MonitorName,
+		MonitorIndex: shot.MonitorIndex,
+		Backend:      string(shot.Backend),
+		BackendNote:  shot.Note,
+		ImageWidth:   shot.Width,
+		ImageHeight:  shot.Height,
+		NativeWidth:  shot.NativeWidth,
+		NativeHeight: shot.NativeHeight,
+		Scale:        shot.Plan.FX,
+		ScreenX:      shot.Bounds[0],
+		ScreenY:      shot.Bounds[1],
+		ScreenWidth:  shot.Bounds[2],
+		ScreenHeight: shot.Bounds[3],
+		CapturedAt:   shot.CapturedAt,
+		CoordSpace:   fmt.Sprintf("model pixels on this %dx%d image; mouse tools take them as-is", shot.Width, shot.Height),
+	}
+	if shot.Uniform {
+		out.Warning = "every pixel in this frame is identical. With backend=auto both capture paths were already tried " +
+			"(dxgi, then gdi), so this is either the UAC secure desktop, a locked session, or a display that is off. " +
+			"Do not click based on this image."
+	}
+
+	s.Logf("screenshot monitor=%d backend=%s %dx%d (native %dx%d)",
+		shot.MonitorIndex, shot.Backend, shot.Width, shot.Height, shot.NativeWidth, shot.NativeHeight)
+
+	// The image goes in its own content block, followed by a one-line text block.
+	//
+	// The structured content already carries every field, but plenty of clients show
+	// a tool result as "the image" and nothing else — and then the one thing a reader
+	// needs to know, which backend produced this picture, is invisible. A fallback
+	// capture looks exactly like a normal one; without this line nobody can tell that
+	// duplication was empty and GDI answered.
+	// The scale is printed because it is the one number a caller can silently get
+	// wrong: at scale 1.00 model coordinates equal screen coordinates, and at 0.67
+	// they do not. Guessing it from the image size means guessing.
+	scale := 1.0
+	if shot.NativeWidth > 0 {
+		scale = float64(shot.Width) / float64(shot.NativeWidth)
+	}
+	// Both sizes are printed, with different words, because they differ and the
+	// difference is the whole coordinate contract: the image is what you click on, the
+	// screen is what those pixels land on.
+	summary := fmt.Sprintf(
+		"本图 %dx%d 像素（坐标系就是它）· 屏幕 %dx%d 物理像素 · scale %.3f · 后端 %s · %s",
+		shot.Width, shot.Height, shot.NativeWidth, shot.NativeHeight,
+		scale, shot.Backend, shot.MonitorName)
+	if in.ShowCursor {
+		summary += " · 已画入光标"
+	}
+	if in.Grid {
+		summary += " · 已叠加坐标网格"
+	}
+	summary += "\n注意：本图在你那边可能被客户端再次缩放显示。坐标一律按上面「本图」的像素算，" +
+		"不要按你看到的显示尺寸估。要确凿的数字就用 grid=true，线旁的数字就是像素坐标。"
+	if !platform.Elevated() {
+		summary += "\nNOTE: this server is NOT elevated. Windows silently discards injected input aimed at a higher-integrity window (a game with an anti-cheat driver, an elevated app), so clicks and keys may do nothing with no error. Run the server as administrator if the target is elevated."
+	}
+	if shot.Note != "" {
+		summary += "\n" + shot.Note
+	}
+	if out.Warning != "" {
+		summary += "\nWARNING: " + out.Warning
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.ImageContent{MIMEType: "image/png", Data: buf.Bytes()},
+			&mcp.TextContent{Text: summary},
+		},
+	}, out, nil
+}
+
+// rememberPlan caches a plan for later coordinate conversion.
+func (s *Server) rememberPlan(p coord.Plan) {
+	if p.NativeW <= 0 || p.ScaledW <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.plans[p.DisplayIndex] = p
+	s.last = p
+	s.have = true
+	s.mu.Unlock()
+}
+
+// planFor returns the plan a coordinate conversion should use.
+//
+// With a monitor index it is that monitor's plan. Without one it is the last
+// screenshot's, which is what "the image you just looked at" means.
+func (s *Server) planFor(monitor *int) (coord.Plan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if monitor != nil {
+		p, ok := s.plans[*monitor]
+		if !ok {
+			return coord.Plan{}, fmt.Errorf("%w: no screenshot of monitor_index %d yet, so model coordinates cannot be mapped. Call screenshot first, or pass coord_space=\"screen\" with physical pixels.",
+				platform.ErrNoPlan, *monitor)
+		}
+		return p, nil
+	}
+	if !s.have {
+		return coord.Plan{}, fmt.Errorf("%w: call screenshot first so there is an image to map model coordinates onto, or pass coord_space=\"screen\" with physical pixels.",
+			platform.ErrNoPlan)
+	}
+	return s.last, nil
+}
+
+// resolve turns a coordinate pair into a virtual-screen pixel.
+//
+// coord_space="model" (the default) maps through the cached plan;
+// coord_space="screen" takes the numbers as physical pixels. The escape hatch
+// matters: a caller that already knows the pixel it wants should not have to
+// take a screenshot to say so.
+func (s *Server) resolve(x, y float64, space string, monitor *int) (int, int, coord.Plan, error) {
+	switch space {
+	case "screen":
+		return int(round(x)), int(round(y)), coord.Plan{}, nil
+	case "", "model":
+		p, err := s.planFor(monitor)
+		if err != nil {
+			return 0, 0, coord.Plan{}, err
+		}
+		sx, sy := p.ModelToScreen(x, y)
+		return sx, sy, p, nil
+	}
+	return 0, 0, coord.Plan{}, fmt.Errorf("unknown coord_space %q: use \"model\" (coordinates on the last screenshot) or \"screen\" (physical pixels)", space)
+}
+
+func round(v float64) float64 {
+	if v < 0 {
+		return float64(int(v - 0.5))
+	}
+	return float64(int(v + 0.5))
+}
+
+// writeGuard runs the stop check and returns the refusal as a tool error.
+func (s *Server) writeGuard(op string) error {
+	return s.State.BeforeWrite(op)
+}
+
+// describeTarget records where the input is going. It is called before a write so
+// the log says which window received it.
+func (s *Server) describeTarget(ctx context.Context) string {
+	target, err := s.Desktop.Foreground(ctx)
+	if err != nil {
+		return "unknown"
+	}
+	return target
+}
+
+// marshalMeta renders a value as compact JSON for a text block.
+func marshalMeta(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// ---- monitors, cursor, capabilities ----
+
+// ListMonitorsIn has no parameters.
+type ListMonitorsIn struct{}
+
+// ListMonitorsOut is the display list.
+type ListMonitorsOut struct {
+	Monitors []platform.Monitor `json:"monitors"`
+	Count    int                `json:"count"`
+}
+
+// ListMonitors lists the displays.
+func (s *Server) ListMonitors(ctx context.Context, _ *mcp.CallToolRequest, _ ListMonitorsIn) (*mcp.CallToolResult, ListMonitorsOut, error) {
+	ms, err := s.Desktop.Monitors(ctx)
+	if err != nil {
+		return nil, ListMonitorsOut{}, err
+	}
+	return nil, ListMonitorsOut{Monitors: ms, Count: len(ms)}, nil
+}
+
+// GetCursorIn has no parameters.
+type GetCursorIn struct{}
+
+// GetCursorOut reports the pointer.
+type GetCursorOut struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	// ModelX/ModelY are the same point on the last screenshot, when there is one.
+	ModelX     *float64 `json:"model_x,omitempty"`
+	ModelY     *float64 `json:"model_y,omitempty"`
+	CoordSpace string   `json:"coord_space"`
+}
+
+// GetCursor reports the pointer position.
+func (s *Server) GetCursor(ctx context.Context, _ *mcp.CallToolRequest, _ GetCursorIn) (*mcp.CallToolResult, GetCursorOut, error) {
+	c, err := s.Desktop.Cursor(ctx)
+	if err != nil {
+		return nil, GetCursorOut{}, err
+	}
+	out := GetCursorOut{X: c.X, Y: c.Y, CoordSpace: "x and y are physical screen pixels"}
+	s.mu.Lock()
+	have, last := s.have, s.last
+	s.mu.Unlock()
+	if have && last.Bounds.Contains(c.X, c.Y) {
+		mx, my := last.ScreenToModel(c.X, c.Y)
+		out.ModelX, out.ModelY = &mx, &my
+		out.CoordSpace = "x and y are physical screen pixels; model_x and model_y are the same point on the last screenshot"
+	}
+	return nil, out, nil
+}
+
+// CapabilitiesIn has no parameters.
+type CapabilitiesIn struct{}
+
+// CapabilitiesOut is the machine-readable declaration from the plan.
+type CapabilitiesOut struct {
+	// Elevated reports whether this process can inject input into elevated windows.
+	// It is not decoration: a lower-integrity process can screenshot an elevated
+	// target and cannot touch it, and nothing reports that at the point of failure.
+	Elevated       bool          `json:"elevated"`
+	Capture        CaptureCaps   `json:"capture"`
+	Hotkey         HotkeyCaps    `json:"hotkey"`
+	Input          InputCaps     `json:"input"`
+	HooksInstalled []string      `json:"hooks_installed"`
+	Tools          []string      `json:"tools"`
+	ReadOnlyTools  []string      `json:"read_only_tools"`
+	Limits         LimitsCaps    `json:"limits"`
+	Emergency      EmergencyCaps `json:"emergency"`
+}
+
+// CaptureCaps says how the screen is read.
+type CaptureCaps struct {
+	Backend  string `json:"backend"`
+	Fallback string `json:"fallback"`
+	API      string `json:"api"`
+	Hooking  bool   `json:"hooking"`
+	Injects  bool   `json:"injects_into_other_processes"`
+	Notes    string `json:"notes"`
+}
+
+// InputCaps says how the pointer and keyboard are driven, and the one constraint
+// that silently disables them.
+type InputCaps struct {
+	Method string `json:"method"`
+	// Elevation is whether this process can reach elevated windows. Windows discards
+	// input injected by a lower-integrity process into a higher-integrity window, and
+	// reports nothing: SendInput says the events were inserted, and they disappear at
+	// delivery. A game with an anti-cheat driver runs elevated, so a normal-user server
+	// can screenshot it and cannot click it.
+	Elevation ElevationCaps `json:"elevation"`
+}
+
+// ElevationCaps is the UIPI state.
+type ElevationCaps struct {
+	// Elevated is whether the server itself runs as administrator.
+	Elevated bool `json:"elevated"`
+	// ReachesElevatedTargets is Elevated: false means clicks on an elevated window
+	// silently do nothing.
+	ReachesElevatedTargets bool   `json:"reaches_elevated_targets"`
+	Note                   string `json:"note"`
+}
+
+// HotkeyCaps says how the stop is operated.
+type HotkeyCaps struct {
+	Stop   string `json:"stop"`
+	Resume string `json:"resume"`
+	Method string `json:"method"`
+	// AIPeriod canClearStop states the rule the tool layer enforces.
+	AICanClearStop bool `json:"ai_can_clear_stop"`
+}
+
+// LimitsCaps lists what the tool can and cannot do, so a caller does not spend
+// calls discovering it.
+type LimitsCaps struct {
+	// CapturesUAC is false: the secure desktop belongs to a different session and
+	// neither backend can see it.
+	CapturesUAC bool `json:"captures_uac_secure_desktop"`
+	// CapturesFullscreenApps is "gdi-fallback" when backend=auto can capture a
+	// fullscreen application, and "no" otherwise.
+	//
+	// It is a string rather than a bool because the honest answer is not yes or no.
+	// Desktop Duplication cannot: it reads what DWM composited, and a fullscreen
+	// app's swapchain is not in that composition, so duplication returns a correct
+	// picture of an empty layer. GDI reads the display surface and usually can. A
+	// caller told "false" would skip screenshots on a game it could have seen; one
+	// told "true" would trust a black frame.
+	CapturesFullscreenApps string `json:"captures_fullscreen_apps"`
+	UIATree                bool   `json:"ui_element_tree"`
+	RecordsVideo           bool   `json:"records_video"`
+	MultiMachine           bool   `json:"multi_machine"`
+}
+
+// EmergencyCaps explains the stop semantics.
+type EmergencyCaps struct {
+	// Engaged reports the current state.
+	Engaged bool `json:"engaged"`
+	// MixedTools are tools whose behaviour splits by argument, with the rule spelled
+	// out. Putting them in either list would be a lie in one direction: alt_tab "open"
+	// changes what the next keypress does, while alt_tab "commit" only lets go of Alt.
+	MixedTools map[string]string `json:"mixed_tools,omitempty"`
+	// RefusedTools are the tools that do nothing while it is engaged.
+	RefusedTools []string `json:"refused_tools"`
+	// AllowedTools still work, so a person can see where the AI got to.
+	AllowedTools []string `json:"allowed_tools"`
+	// ReleasesHeldKeys is true: the stop lets go of every held key before returning, so
+	// nothing stays pressed on a machine that has been told to stop.
+	ReleasesHeldKeys     bool   `json:"releases_held_keys"`
+	InterruptGranularity string `json:"interrupt_granularity"`
+}
+
+// Capabilities reports the declaration.
+func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ CapabilitiesIn) (*mcp.CallToolResult, CapabilitiesOut, error) {
+	snap := s.State.Snapshot()
+	stopName, resumeName := s.bindings()
+	out := CapabilitiesOut{
+		Elevated: platform.Elevated(),
+		Capture: CaptureCaps{
+			Backend:  "dxgi",
+			Fallback: "gdi",
+			API:      "IDXGIOutputDuplication, with BitBlt/PrintWindow as the fallback",
+			Hooking:  false,
+			Injects:  false,
+			Notes: "Frames are read with the OS capture APIs only. Nothing is injected into another process, " +
+				"no global hook is installed, and no other process's input passes through this one. " +
+				"backend=auto tries Desktop Duplication first and falls back to GDI whenever duplication returns an " +
+				"empty frame, which is what happens with a fullscreen game: duplication sees only what DWM composited, " +
+				"while GDI reads the display surface. The UAC secure desktop and a locked session cannot be captured " +
+				"by either — that is a Windows boundary, not a bug.",
+		},
+		Hotkey: HotkeyCaps{
+			Stop:   stopName,
+			Resume: resumeName,
+			Method: "RegisterHotKey",
+			// The point of the whole design, stated where a model will read it.
+			AICanClearStop: false,
+		},
+		Input: InputCaps{
+			Method: "SendInput",
+			Elevation: ElevationCaps{
+				Elevated:               platform.Elevated(),
+				ReachesElevatedTargets: platform.Elevated(),
+				Note: "Windows UIPI discards input injected by a lower-integrity process into a " +
+					"higher-integrity window, and it does so silently: SendInput reports the events as " +
+					"inserted and they disappear on delivery, so a click that did nothing looks exactly " +
+					"like a click that worked. A game with an anti-cheat driver, or any app started with " +
+					"\"Run as administrator\", is normally elevated. If clicks and keys have no effect on " +
+					"such a target, run this server as administrator too (elevated=true above). " +
+					"Screenshots are unaffected: reading the screen is not subject to UIPI.",
+			},
+		},
+		HooksInstalled: []string{},
+		Tools: []string{
+			"screenshot", "list_monitors", "get_cursor",
+			"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+			"type_text", "press_key",
+			"type_text", "press_key", "key_down", "key_up", "keys_held",
+			"alt_tab", "script_run", "script_status", "script_abort",
+			"emergency_status", "emergency_resume", "capabilities",
+		},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities"},
+		Limits: LimitsCaps{
+			CapturesUAC:            false,
+			CapturesFullscreenApps: "gdi-fallback",
+			UIATree:                false,
+			RecordsVideo:           false,
+			MultiMachine:           false,
+		},
+		Emergency: EmergencyCaps{
+			Engaged:      snap.Stopped,
+			RefusedTools: []string{"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll", "type_text", "press_key", "key_down", "script_run"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities"},
+			MixedTools: map[string]string{
+				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
+					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +
+					"every later key into a shortcut",
+			},
+			ReleasesHeldKeys:     true,
+			InterruptGranularity: fmt.Sprintf("before each input event batch; a long type_text is sent in chunks of %d characters so the stop is re-checked between them", MaxTextChunk),
+		},
+	}
+	return nil, out, nil
+}
+
+// ---- emergency ----
+
+// EmergencyStatusIn has no parameters.
+type EmergencyStatusIn struct{}
+
+// EmergencyStatusOut reports the stop.
+type EmergencyStatusOut struct {
+	Stopped      bool   `json:"stopped"`
+	Hotkey       string `json:"hotkey"`
+	ResumeHotkey string `json:"resume_hotkey"`
+	Since        string `json:"since,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Stops        uint64 `json:"stops"`
+	Resumes      uint64 `json:"resumes"`
+	// HowToResume restates the only path out.
+	HowToResume string `json:"how_to_resume"`
+}
+
+// EmergencyStatus reports the stop state.
+func (s *Server) EmergencyStatus(_ context.Context, _ *mcp.CallToolRequest, _ EmergencyStatusIn) (*mcp.CallToolResult, EmergencyStatusOut, error) {
+	snap := s.State.Snapshot()
+	stopName, resumeName := s.bindings()
+	return nil, EmergencyStatusOut{
+		Stopped:      snap.Stopped,
+		Hotkey:       stopName,
+		ResumeHotkey: resumeName,
+		Since:        snap.Since,
+		Source:       snap.Source,
+		Stops:        snap.Stops,
+		Resumes:      snap.Resumes,
+		HowToResume:  fmt.Sprintf("Only a person at the keyboard can clear this: press %s. There is no tool that does it.", resumeName),
+	}, nil
+}
+
+// EmergencyResumeIn has no parameters.
+type EmergencyResumeIn struct{}
+
+// EmergencyResumeOut is never returned successfully.
+type EmergencyResumeOut struct{}
+
+// EmergencyResume always refuses.
+//
+// This is the one place where the AI is deliberately given no authority. If it
+// could clear the stop, the stop would be useless in the only scenario it exists
+// for — the AI doing something wrong — so the refusal is a feature and the error
+// message says how a person clears it instead.
+func (s *Server) EmergencyResume(_ context.Context, _ *mcp.CallToolRequest, _ EmergencyResumeIn) (*mcp.CallToolResult, EmergencyResumeOut, error) {
+	err := s.State.DenyAIResume()
+	s.Logf("emergency_resume refused (ai attempt)")
+	_, resumeName := s.bindings()
+	return nil, EmergencyResumeOut{}, fmt.Errorf("%w Press %s at the keyboard.", err, resumeName)
+}
+
+// JSON renders a value as indented JSON, for the -capabilities flag.
+func JSON(v any) string {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}

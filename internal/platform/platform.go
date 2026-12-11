@@ -1,0 +1,164 @@
+// Package platform is the seam between the tool layer and the operating
+// system.
+//
+// Everything above it (MCP plumbing, tool schemas, coordinate mapping, the
+// emergency-stop rules) is portable and tested on any machine; everything below
+// it is Win32. The interface exists so the portable half can be exercised
+// without a desktop, and so a tool that forgot to check the stop is caught by a
+// test rather than by a person watching the cursor move.
+package platform
+
+import (
+	"context"
+	"errors"
+	"image"
+
+	"winmcp/internal/coord"
+)
+
+// Errors the tool layer turns into specific messages.
+var (
+	// ErrUnsupported is reported on a platform with no desktop backend.
+	ErrUnsupported = errors.New("platform: no desktop backend on this platform")
+	// ErrNoHotkeys is reported when the platform cannot bind global hotkeys at
+	// all. It is separate from ErrUnsupported because the remedy is different:
+	// one means "wrong operating system", the other means "this chord is taken".
+	ErrNoHotkeys = errors.New("platform: this build cannot bind global hotkeys")
+	// ErrNoPlan is reported when a coordinate was given in model space before
+	// any screenshot established what model space is.
+	ErrNoPlan = errors.New("platform: no screenshot yet, so model coordinates have no meaning")
+	// ErrInputBlocked is reported when SendInput reported fewer events than it
+	// was given, which is what UIPI does when the target has a higher
+	// integrity level. It is an error rather than a silent no-op because a
+	// click that did not happen must not look like one that did.
+	ErrInputBlocked = errors.New("platform: the system accepted fewer input events than were sent (the target window likely runs at a higher integrity level)")
+)
+
+// Monitor describes one display.
+type Monitor struct {
+	Index       int     `json:"index"`
+	Name        string  `json:"name"`
+	X           int     `json:"x"`
+	Y           int     `json:"y"`
+	Width       int     `json:"width"`
+	Height      int     `json:"height"`
+	PixelWidth  int     `json:"pixel_width"`
+	PixelHeight int     `json:"pixel_height"`
+	DPI         int     `json:"dpi"`
+	Scale       float64 `json:"scale"`
+	Primary     bool    `json:"primary"`
+	WorkX       int     `json:"work_x"`
+	WorkY       int     `json:"work_y"`
+	WorkWidth   int     `json:"work_width"`
+	WorkHeight  int     `json:"work_height"`
+	Rotation    string  `json:"rotation,omitempty"`
+}
+
+// Backend names a capture route as reported to the model.
+type Backend string
+
+const (
+	BackendDuplication Backend = "dxgi"
+	BackendGDI         Backend = "gdi"
+	BackendNone        Backend = "none"
+)
+
+// CaptureRequest is everything a capture is asked for.
+//
+// It is a struct rather than a parameter list because the list had already grown to
+// five positional booleans-and-ints, where a caller swapping two of them gets a
+// plausible-looking wrong answer instead of a compile error.
+type CaptureRequest struct {
+	// MonitorIndex selects the display; -1 means the primary.
+	MonitorIndex int
+	// MaxEdge is the longest edge of the returned image; 0 keeps native size.
+	MaxEdge int
+	// Backend is "auto", "dxgi" or "gdi".
+	Backend string
+	// ShowCursor draws the pointer into the image. It forces GDI.
+	ShowCursor bool
+	// Grid overlays a labelled coordinate grid, so coordinates can be read off the
+	// image instead of estimated.
+	Grid bool
+}
+
+// Shot is one captured frame.
+type Shot struct {
+	// Image is the pixels, already composited to opaque RGBA and scaled to the
+	// size reported in Width/Height.
+	Image image.Image
+	// Width and Height are the image's size, which is the model's coordinate
+	// space.
+	Width, Height int
+	// MonitorIndex, MonitorName and Bounds describe what was captured.
+	MonitorIndex int
+	MonitorName  string
+	Bounds       [4]int // x, y, w, h in physical pixels
+	// NativeWidth/NativeHeight are the display's size in physical pixels.
+	NativeWidth, NativeHeight int
+	// Backend is the route that actually ran, and Note explains a fallback.
+	Backend Backend
+	Note    string
+	// Uniform is set when every pixel of the captured frame was identical,
+	// which on a real desktop means the capture failed silently.
+	Uniform bool
+	// CapturedAt is the frame's timestamp, in RFC3339.
+	CapturedAt string
+	// Plan is the coordinate mapping this image establishes: model pixels in,
+	// physical screen pixels out.
+	Plan coord.Plan
+}
+
+// MouseButton names a button.
+type MouseButton string
+
+const (
+	ButtonLeft   MouseButton = "left"
+	ButtonRight  MouseButton = "right"
+	ButtonMiddle MouseButton = "middle"
+)
+
+// Cursor is the pointer's position on the virtual screen.
+type Cursor struct {
+	X, Y int
+}
+
+// Desktop is the OS surface the tools drive.
+//
+// Every method that moves the pointer or types is a write, and the tool layer
+// gates all of them behind the emergency stop before calling. The backend does
+// not re-check: one gate, in one place, so there is no second copy of the rule
+// to drift.
+type Desktop interface {
+	// Monitors lists the displays, primary first.
+	Monitors(ctx context.Context) ([]Monitor, error)
+	// Capture grabs one monitor. It also records the plan that later coordinate
+	// conversion uses, so a mouse call can be given image coordinates.
+	Capture(ctx context.Context, req CaptureRequest) (*Shot, error)
+	// Cursor reads the pointer's virtual-screen position.
+	Cursor(ctx context.Context) (Cursor, error)
+	// MoveTo moves the pointer to a virtual-screen pixel.
+	MoveTo(ctx context.Context, x, y int) error
+	// ClickAt moves and clicks. count of 0 means 1.
+	ClickAt(ctx context.Context, x, y int, button MouseButton, count int) error
+	// DragFromTo presses at one point, moves in steps, and releases.
+	DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, button MouseButton, steps int) error
+	// ScrollAt moves to a point and turns the wheel. A positive delta scrolls
+	// up (away from the user), matching the tool's documented sign.
+	ScrollAt(ctx context.Context, x, y, delta int) error
+	// TypeText sends text as Unicode key events.
+	TypeText(ctx context.Context, text string) error
+	// PressKey sends one chord, e.g. "ctrl+shift+esc": down and up in one batch.
+	PressKey(ctx context.Context, chord string) error
+	// KeyDown holds a chord down: the modifiers and the key, without the release.
+	KeyDown(ctx context.Context, chord string) error
+	// KeyUp releases a chord previously held with KeyDown.
+	KeyUp(ctx context.Context, chord string) error
+
+	// Foreground names the window that would receive input right now. The tool
+	// layer reports it alongside an action so a person reading the log knows
+	// where the input went — never what was typed.
+	Foreground(ctx context.Context) (string, error)
+	// Close releases anything held (capture streams).
+	Close() error
+}

@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinMCP</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --line: #e3e6ea;
+    --text: #1b1f24;
+    --muted: #6a7280;
+    --accent: #2f6feb;
+    --accent-text: #ffffff;
+    --danger: #c8342b;
+    --danger-bg: #fdeceb;
+    --ok: #1f7a44;
+    --ok-bg: #eaf6ee;
+    --warn: #8a5a00;
+    --warn-bg: #fdf3e0;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171a;
+      --card: #1c2024;
+      --line: #2b3137;
+      --text: #e7eaee;
+      --muted: #9aa3ae;
+      --accent: #5a92ff;
+      --accent-text: #0b0e11;
+      --danger: #ff6b5e;
+      --danger-bg: #3a1c1a;
+      --ok: #6fcf97;
+      --ok-bg: #16301f;
+      --warn: #e0a94a;
+      --warn-bg: #33280f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 16px 48px;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; font-weight: 650; letter-spacing: .01em; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 20px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 18px 16px;
+    margin-bottom: 16px;
+  }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .row + .row { margin-top: 12px; }
+  .status {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 17px; font-weight: 600;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .dot.run { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+  .dot.stop { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-bg); }
+  .meta { color: var(--muted); font-size: 13px; }
+  button {
+    font: inherit; cursor: pointer;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text);
+    padding: 9px 16px;
+    min-height: 40px;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+    font-weight: 600;
+  }
+  button.danger {
+    background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600;
+  }
+  .actions { margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap; }
+  h2 { font-size: 14px; text-transform: none; letter-spacing: .01em; margin: 0 0 12px; font-weight: 650; }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+  .field { margin-bottom: 14px; }
+  input[type=text], input[type=number] {
+    width: 100%; font: inherit; color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 9px 11px;
+    min-height: 40px;
+    font-variant-numeric: tabular-nums;
+  }
+  input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input.bad { border-color: var(--danger); }
+  .hint { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+  .hint.bad { color: var(--danger); }
+  .hint.good { color: var(--ok); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 560px) { .grid2 { grid-template-columns: 1fr; } }
+  .banner {
+    border-radius: 8px; padding: 11px 13px; font-size: 13.5px;
+    margin-bottom: 14px;
+  }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); }
+  .banner.bad { background: var(--danger-bg); color: var(--danger); }
+  .banner.ok { background: var(--ok-bg); color: var(--ok); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; font-size: 13px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .footer { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 24px; }
+  .kbd {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 12.5px; background: var(--bg); border: 1px solid var(--line);
+    border-radius: 5px; padding: 1px 6px;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>WinMCP</h1>
+  <p class="sub">本机桌面控制 · 急停只能由人解除</p>
+
+  <section class="card" aria-labelledby="state-heading">
+    <h2 id="state-heading">状态</h2>
+    <div class="status" role="status" aria-live="polite">
+      <span class="dot" id="dot"></span>
+      <span id="stateText">读取中…</span>
+    </div>
+    <p class="meta" id="stateMeta"></p>
+    <div class="actions">
+      <button id="btnStop" class="danger">急停</button>
+      <button id="btnResume" class="primary">解除急停</button>
+    </div>
+    <p class="hint" id="hotkeyHint"></p>
+  </section>
+
+  <div id="banner"></div>
+
+  <section class="card" aria-labelledby="keys-heading">
+    <h2 id="keys-heading">按键</h2>
+    <form id="keysForm" novalidate>
+      <div class="grid2">
+        <div class="field">
+          <label for="stopChord">急停</label>
+          <input type="text" id="stopChord" autocomplete="off" spellcheck="false" aria-describedby="stopHint">
+          <p class="hint" id="stopHint"></p>
+        </div>
+        <div class="field">
+          <label for="resumeChord">解除急停</label>
+          <input type="text" id="resumeChord" autocomplete="off" spellcheck="false" aria-describedby="resumeHint">
+          <p class="hint" id="resumeHint"></p>
+        </div>
+      </div>
+      <p class="hint">写法：<span class="kbd">ctrl+alt+pause</span>、<span class="kbd">ctrl+alt+f12</span>、<span class="kbd">ctrl+shift+home</span>。改完保存即刻生效，不用重启。</p>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="shot-heading">
+    <h2 id="shot-heading">截图默认值</h2>
+    <form id="shotForm" novalidate>
+      <div class="grid2">
+        <div class="field">
+          <label for="downscale">最长边（像素）</label>
+          <input type="number" id="downscale" min="0" max="7680" step="1">
+          <p class="hint">0 表示原始分辨率。1280 左右视觉模型最准。</p>
+        </div>
+        <div class="field">
+          <label for="backend">捕获后端</label>
+          <input type="text" id="backend" list="backends" autocomplete="off" spellcheck="false">
+          <datalist id="backends">
+            <option value="auto"></option>
+            <option value="dxgi"></option>
+            <option value="gdi"></option>
+          </datalist>
+          <p class="hint">auto 优先 DXGI，不支持时降到 GDI。</p>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="mcp-heading">
+    <h2 id="mcp-heading">MCP 网络端点</h2>
+    <form id="mcpForm" novalidate>
+      <div class="field">
+        <label for="token">访问令牌</label>
+        <input type="text" id="token" readonly spellcheck="false" autocomplete="off" style="font-family:ui-monospace,Consolas,monospace">
+        <p class="hint" id="tokenHint">客户端连接时要带上这一串。</p>
+      </div>
+      <div class="banner" id="mcpBanner" style="display:none"></div>
+      <div class="actions" style="margin:0 0 14px">
+        <button id="btnLAN" type="button">开放到局域网</button>
+        <button id="btnLocalOnly" type="button">只允许本机</button>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label for="mcpListen">监听地址</label>
+          <input type="text" id="mcpListen" autocomplete="off" spellcheck="false">
+          <p class="hint">0.0.0.0:端口 = 局域网可连；127.0.0.1:端口 = 只有本机。</p>
+        </div>
+        <div class="field">
+          <label for="mcpPath">路径</label>
+          <input type="text" id="mcpPath" autocomplete="off" spellcheck="false">
+          <p class="hint">默认 /mcp，客户端填这个地址。</p>
+        </div>
+      </div>
+      <div class="actions" style="margin-top:4px">
+        <button id="btnToken" type="button">重新生成令牌</button>
+        <button id="btnCopy" type="button">复制连接信息</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="panel-heading">
+    <h2 id="panel-heading">控制面板</h2>
+    <form id="panelForm" novalidate>
+      <div class="field">
+        <label for="listen">监听地址</label>
+        <input type="text" id="listen" autocomplete="off" spellcheck="false">
+        <p class="hint">只能是本机回环地址。这个面板能急停、能改配置，绑到网络上等于把急停按钮交出去。</p>
+      </div>
+    </form>
+  </section>
+
+  <div class="actions" style="margin-bottom:16px">
+    <button id="btnSave" class="primary">保存并生效</button>
+    <button id="btnReload">从磁盘重读</button>
+  </div>
+
+  <section class="card" aria-labelledby="preview-heading">
+    <h2 id="preview-heading">屏幕预览</h2>
+    <p class="hint" style="margin-top:0">这是 AI 调 screenshot 时会拿到的东西（不含坐标元数据）。</p>
+    <div class="actions" style="margin-top:0;margin-bottom:12px">
+      <button id="btnShot" type="button">抓一张</button>
+      <span class="meta" id="shotMeta"></span>
+    </div>
+    <div id="shotWrap" style="display:none;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg)">
+      <img id="shot" alt="当前屏幕截图" style="display:block;width:100%;height:auto">
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="caps-heading">
+    <h2 id="caps-heading">这台机器上实际在用的</h2>
+    <dl id="caps"></dl>
+  </section>
+
+  <p class="footer" id="footer"></p>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    dot: $("dot"), stateText: $("stateText"), stateMeta: $("stateMeta"),
+    btnStop: $("btnStop"), btnResume: $("btnResume"), hotkeyHint: $("hotkeyHint"),
+    banner: $("banner"),
+    stopChord: $("stopChord"), resumeChord: $("resumeChord"),
+    stopHint: $("stopHint"), resumeHint: $("resumeHint"),
+    downscale: $("downscale"), backend: $("backend"), listen: $("listen"),
+    token: $("token"), tokenHint: $("tokenHint"),
+    mcpListen: $("mcpListen"), mcpPath: $("mcpPath"),
+    mcpBanner: $("mcpBanner"), btnLAN: $("btnLAN"), btnLocalOnly: $("btnLocalOnly"),
+    btnToken: $("btnToken"), btnCopy: $("btnCopy"),
+    btnSave: $("btnSave"), btnReload: $("btnReload"),
+    caps: $("caps"), footer: $("footer"),
+    btnShot: $("btnShot"), shot: $("shot"), shotWrap: $("shotWrap"), shotMeta: $("shotMeta"),
+  };
+
+  let state = null;
+  let dirty = false;
+  const chordCheck = { stop: null, resume: null };
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    });
+    const text = await res.text();
+    let body = null;
+    try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+    if (!res.ok) throw new Error(typeof body === "string" ? body : (body && body.error) || res.statusText);
+    return body;
+  }
+
+  function banner(kind, text) {
+    if (!text) { el.banner.innerHTML = ""; return; }
+    const div = document.createElement("div");
+    div.className = "banner " + kind;
+    div.textContent = text;
+    el.banner.innerHTML = "";
+    el.banner.appendChild(div);
+  }
+
+  function render(s) {
+    state = s;
+    el.dot.className = "dot " + (s.stopped ? "stop" : "run");
+    el.stateText.textContent = s.stopped ? "已急停" : "运行中";
+
+    const bits = [];
+    if (s.stopped && s.since) bits.push("自 " + s.since);
+    if (s.stopped && s.source) bits.push("来源 " + s.source);
+    bits.push(`急停 ${s.stops} 次 / 解除 ${s.resumes} 次`);
+    el.stateMeta.textContent = bits.join(" · ");
+
+    el.btnStop.disabled = s.stopped;
+    el.btnResume.disabled = !s.stopped;
+
+    el.hotkeyHint.innerHTML = "";
+    el.hotkeyHint.append("键盘上：按 ");
+    el.hotkeyHint.appendChild(kbd(s.bound_stop));
+    el.hotkeyHint.append(" 急停，按 ");
+    el.hotkeyHint.appendChild(kbd(s.bound_resume));
+    el.hotkeyHint.append(" 解除。");
+
+    if (!dirty) {
+      el.stopChord.value = s.config.stop_hotkey;
+      el.resumeChord.value = s.config.resume_hotkey;
+      el.downscale.value = s.config.screenshot.downscale;
+      el.backend.value = s.config.screenshot.backend || "auto";
+      el.listen.value = s.config.ui.listen;
+      el.listen.disabled = !s.config.ui.enabled;
+      el.token.value = s.config.mcp.token || "";
+      el.mcpListen.value = s.config.mcp.listen;
+      el.mcpPath.value = s.config.mcp.path;
+      updateTokenHint(s);
+      updateMCPBanner(s);
+    }
+
+    if (s.bind_error) {
+      banner("bad", "热键没有绑定成功：" + s.bind_error);
+    } else if (s.bound_stop !== s.config.stop_hotkey || s.bound_resume !== s.config.resume_hotkey) {
+      banner("warn", "配置文件里的按键和实际绑定不一致，可能刚改过还没生效。");
+    } else if (!s.config.ui.enabled) {
+      banner("warn", "控制面板在配置里是关闭的；这个页面是从还开着的旧进程打开的。");
+    } else {
+      banner(null, null);
+    }
+
+    renderCaps(s.capabilities);
+    el.footer.textContent = "WinMCP " + s.version + " · 本机 " + location.host;
+  }
+
+  function kbd(text) {
+    const span = document.createElement("span");
+    span.className = "kbd";
+    span.textContent = text;
+    return span;
+  }
+
+  function renderCaps(c) {
+    el.caps.innerHTML = "";
+    if (!c) return;
+    const add = (k, v) => {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      el.caps.append(dt, dd);
+    };
+    add("捕获", c.capture.backend + "（兜底 " + c.capture.fallback + "）");
+    add("API", c.capture.api);
+    add("全局钩子", c.hooks_installed && c.hooks_installed.length ? c.hooks_installed.join(", ") : "无");
+    add("注入其他进程", c.capture.injects_into_other_processes ? "是" : "否");
+    add("急停方式", c.hotkey.method);
+    add("AI 能解除急停", c.hotkey.ai_can_clear_stop ? "能" : "不能");
+    add("中断粒度", c.emergency.interrupt_granularity);
+    add("拍不到 UAC 安全桌面", c.limits.captures_uac_secure_desktop ? "不成立" : "是（Windows 的限制）");
+    add("全屏游戏", c.limits.captures_fullscreen_apps === "no" ? "拍不到" : "能拍（DXGI 空帧时自动改用 GDI）");
+  }
+
+  async function refresh() {
+    try {
+      render(await api("/api/state"));
+    } catch (e) {
+      el.dot.className = "dot stop";
+      el.stateText.textContent = "连不上";
+      banner("bad", "控制面板连不上：" + e.message);
+    }
+  }
+
+  async function checkChord(which, value) {
+    const input = which === "stop" ? el.stopChord : el.resumeChord;
+    const hint = which === "stop" ? el.stopHint : el.resumeHint;
+    hint.className = "hint";
+    if (!value.trim()) {
+      hint.textContent = "不能为空。";
+      hint.classList.add("bad");
+      input.classList.add("bad");
+      chordCheck[which] = false;
+      return;
+    }
+    try {
+      const out = await api("/api/chord", { method: "POST", body: JSON.stringify({ key: value }) });
+      if (!out.ok) {
+        hint.textContent = out.error;
+        hint.classList.add("bad");
+        input.classList.add("bad");
+        chordCheck[which] = false;
+        return;
+      }
+      input.classList.remove("bad");
+      if (out.conflict) {
+        hint.textContent = out.name + " · " + out.conflict;
+        hint.classList.add("bad");
+        chordCheck[which] = false;
+        return;
+      }
+      hint.textContent = out.name + " · " + out.vk + " · 可用";
+      hint.classList.add("good");
+      chordCheck[which] = true;
+    } catch (e) {
+      hint.textContent = e.message;
+      hint.classList.add("bad");
+      chordCheck[which] = false;
+    }
+  }
+
+  // mcpURLs prefers what is actually listening over what the config asks for: after
+  // a failed rebind the two differ, and showing the config would be a lie.
+  function mcpURLs(s) {
+    const st = s.mcp_state || {};
+    if (st.urls && st.urls.length) return st.urls;
+    const listen = s.config.mcp.listen || "";
+    if (/^(0\.0\.0\.0|::|\[::\]):/.test(listen)) return [];
+    return ["http://" + listen + s.config.mcp.path];
+  }
+
+  function updateTokenHint(s) {
+    const st = s.mcp_state || {};
+    if (!s.config.mcp.enabled) {
+      el.tokenHint.textContent = "端点已在配置里关闭。";
+      el.tokenHint.className = "hint";
+      return;
+    }
+    if (!st.running) {
+      el.tokenHint.textContent = "端点没有在监听，看上面的错误。";
+      el.tokenHint.className = "hint bad";
+      return;
+    }
+    const urls = mcpURLs(s);
+    el.tokenHint.className = "hint";
+    el.tokenHint.textContent = urls.length
+      ? "客户端连 " + urls[0] + " ，带上这一串作为 Bearer 令牌。"
+      : "已绑 0.0.0.0 但没找到可用网卡地址，用本机 IP 加端口自己拼。";
+  }
+
+  function updateMCPBanner(s) {
+    const st = s.mcp_state || {};
+    const b = el.mcpBanner;
+    if (!s.config.mcp.enabled) {
+      b.style.display = "block";
+      b.className = "banner warn";
+      b.textContent = "MCP 网络端点在配置里是关的，客户端连不上。";
+      return;
+    }
+    if (!st.running) {
+      b.style.display = "block";
+      b.className = "banner bad";
+      b.textContent = "MCP 端点没有在监听。配置要的是 " + s.config.mcp.listen + "，检查端口占用和地址是否写错。";
+      return;
+    }
+    const urls = mcpURLs(s);
+    if (st.lan) {
+      b.style.display = "block";
+      b.className = "banner ok";
+      b.textContent = "正在监听 " + st.bound + "，局域网可以连：" + (urls[0] || st.bound);
+      return;
+    }
+    b.style.display = "block";
+    b.className = "banner warn";
+    b.textContent = "正在监听 " + st.bound + "，只有本机能连。要让别的设备连，点「开放到局域网」。";
+  }
+
+  function collect() {
+    const cfg = JSON.parse(JSON.stringify(state.config));
+    cfg.stop_hotkey = el.stopChord.value.trim();
+    cfg.resume_hotkey = el.resumeChord.value.trim();
+    cfg.screenshot.downscale = Number(el.downscale.value);
+    cfg.screenshot.backend = el.backend.value.trim() || "auto";
+    if (!el.listen.disabled) cfg.ui.listen = el.listen.value.trim();
+    cfg.mcp.listen = el.mcpListen.value.trim();
+    cfg.mcp.path = el.mcpPath.value.trim() || "/mcp";
+    return cfg;
+  }
+
+  async function save() {
+    el.btnSave.disabled = true;
+    try {
+      const cfg = collect();
+      render(await api("/api/config", { method: "POST", body: JSON.stringify(cfg) }));
+      dirty = false;
+      banner("ok", "已保存，热键已生效。");
+    } catch (e) {
+      banner("bad", "保存失败：" + e.message);
+    } finally {
+      el.btnSave.disabled = false;
+    }
+  }
+
+  el.btnStop.addEventListener("click", async () => {
+    try { render(await api("/api/stop", { method: "POST", body: "{}" })); }
+    catch (e) { banner("bad", "急停失败：" + e.message); }
+  });
+
+  el.btnResume.addEventListener("click", async () => {
+    try { render(await api("/api/resume", { method: "POST", body: "{}" })); }
+    catch (e) { banner("bad", "解除失败：" + e.message); }
+  });
+
+  el.btnSave.addEventListener("click", save);
+  el.btnReload.addEventListener("click", async () => {
+    dirty = false;
+    await refresh();
+    banner("ok", "已从磁盘重读。");
+  });
+
+  for (const input of [el.stopChord, el.resumeChord, el.downscale, el.backend, el.listen, el.mcpListen, el.mcpPath]) {
+    input.addEventListener("input", () => { dirty = true; });
+  }
+
+  el.btnToken.addEventListener("click", async () => {
+    if (!confirm("重新生成后，已经在用的客户端会因为令牌不对而连不上，需要重新填。继续？")) return;
+    el.btnToken.disabled = true;
+    try {
+      render(await api("/api/token", { method: "POST", body: "{}" }));
+      dirty = false;
+      banner("ok", "令牌已更换，旧令牌立即失效。");
+    } catch (e) {
+      banner("bad", "生成失败：" + e.message);
+    } finally {
+      el.btnToken.disabled = false;
+    }
+  });
+
+  async function setListen(listen) {
+    const cfg = JSON.parse(JSON.stringify(state.config));
+    cfg.mcp.listen = listen;
+    try {
+      render(await api("/api/config", { method: "POST", body: JSON.stringify(cfg) }));
+      dirty = false;
+      banner("ok", "已改为 " + listen + "，端点已重启。");
+    } catch (e) {
+      banner("bad", "改失败：" + e.message);
+    }
+  }
+
+  function withHost(host) {
+    const cur = state.config.mcp.listen || "127.0.0.1:8791";
+    const port = (cur.match(/:(\d+)$/) || [, "8791"])[1];
+    return host + ":" + port;
+  }
+
+  el.btnLAN.addEventListener("click", () => setListen(withHost("0.0.0.0")));
+  el.btnLocalOnly.addEventListener("click", () => setListen(withHost("127.0.0.1")));
+
+  el.btnShot.addEventListener("click", () => {
+    el.btnShot.disabled = true;
+    el.shotMeta.textContent = "抓取中…";
+    const url = "/api/screenshot.png?t=" + Date.now();
+    const probe = new Image();
+    probe.onload = () => {
+      el.shot.src = url;
+      el.shotWrap.style.display = "block";
+      el.shotMeta.textContent = probe.naturalWidth + "×" + probe.naturalHeight + " · " + new Date().toLocaleTimeString();
+      el.btnShot.disabled = false;
+    };
+    probe.onerror = async () => {
+      // The response was an error, so read it as text to show the reason.
+      try {
+        const r = await fetch(url);
+        el.shotMeta.textContent = (await r.text()) || "截图失败";
+      } catch (e) {
+        el.shotMeta.textContent = "截图失败：" + e.message;
+      }
+      el.btnShot.disabled = false;
+    };
+    probe.src = url;
+  });
+
+  el.btnCopy.addEventListener("click", async () => {
+    const urls = mcpURLs(state);
+    const text = [
+      "URL: " + (urls[0] || (state.config.mcp.listen + state.config.mcp.path)),
+      "Authorization: Bearer " + el.token.value,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      banner("ok", "连接信息已复制。");
+    } catch {
+      banner("bad", "浏览器不让写剪贴板，请手动选中复制。");
+    }
+  });
+  el.stopChord.addEventListener("input", () => checkChord("stop", el.stopChord.value));
+  el.resumeChord.addEventListener("input", () => checkChord("resume", el.resumeChord.value));
+  el.stopChord.addEventListener("blur", () => checkChord("stop", el.stopChord.value));
+  el.resumeChord.addEventListener("blur", () => checkChord("resume", el.resumeChord.value));
+
+  refresh();
+  setInterval(() => { if (!dirty) refresh(); }, 2000);
+})();
+</script>
+</body>
+</html>

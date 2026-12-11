@@ -1,0 +1,293 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"winmcp/internal/keyspec"
+	"winmcp/internal/platform"
+)
+
+// MouseMoveIn are the parameters of mouse_move.
+type MouseMoveIn struct {
+	X          float64 `json:"x" jsonschema:"x coordinate; by default on the last screenshot's image"`
+	Y          float64 `json:"y" jsonschema:"y coordinate; by default on the last screenshot's image"`
+	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default, coordinates on the last screenshot) or \"screen\" (physical pixels)"`
+	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to; omit for the last one"`
+}
+
+// MouseMoveOut reports where the pointer went.
+type MouseMoveOut struct {
+	ScreenX int    `json:"screen_x"`
+	ScreenY int    `json:"screen_y"`
+	Target  string `json:"target"`
+}
+
+// MouseMove moves the pointer.
+func (s *Server) MouseMove(ctx context.Context, _ *mcp.CallToolRequest, in MouseMoveIn) (*mcp.CallToolResult, MouseMoveOut, error) {
+	if err := s.writeGuard("mouse_move"); err != nil {
+		return nil, MouseMoveOut{}, err
+	}
+	sx, sy, _, err := s.resolve(in.X, in.Y, in.CoordSpace, in.Monitor)
+	if err != nil {
+		return nil, MouseMoveOut{}, err
+	}
+	target := s.describeTarget(ctx)
+	if err := s.Desktop.MoveTo(ctx, sx, sy); err != nil {
+		return nil, MouseMoveOut{}, err
+	}
+	s.Logf("mouse_move screen=(%d,%d) from=(%s) target=%q", sx, sy, describeIn(in.CoordSpace), target)
+	return nil, MouseMoveOut{ScreenX: sx, ScreenY: sy, Target: target}, nil
+}
+
+// MouseClickIn are the parameters of mouse_click.
+type MouseClickIn struct {
+	X          float64 `json:"x" jsonschema:"x coordinate; by default on the last screenshot's image"`
+	Y          float64 `json:"y" jsonschema:"y coordinate; by default on the last screenshot's image"`
+	Button     string  `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	Clicks     *int    `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
+	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+}
+
+// MouseClickOut reports what was clicked.
+type MouseClickOut struct {
+	ScreenX int    `json:"screen_x"`
+	ScreenY int    `json:"screen_y"`
+	Button  string `json:"button"`
+	Clicks  int    `json:"clicks"`
+	Target  string `json:"target"`
+}
+
+// MouseClick moves and clicks.
+func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in MouseClickIn) (*mcp.CallToolResult, MouseClickOut, error) {
+	if err := s.writeGuard("mouse_click"); err != nil {
+		return nil, MouseClickOut{}, err
+	}
+	sx, sy, _, err := s.resolve(in.X, in.Y, in.CoordSpace, in.Monitor)
+	if err != nil {
+		return nil, MouseClickOut{}, err
+	}
+	button := platform.MouseButton(in.Button)
+	if button == "" {
+		button = platform.ButtonLeft
+	}
+	count := 1
+	if in.Clicks != nil {
+		count = *in.Clicks
+	}
+	target := s.describeTarget(ctx)
+	if err := s.Desktop.ClickAt(ctx, sx, sy, button, count); err != nil {
+		return nil, MouseClickOut{}, err
+	}
+	s.Logf("mouse_click screen=(%d,%d) button=%s clicks=%d from=(%s) target=%q",
+		sx, sy, button, count, describeIn(in.CoordSpace), target)
+	return nil, MouseClickOut{ScreenX: sx, ScreenY: sy, Button: string(button), Clicks: count, Target: target}, nil
+}
+
+// MouseDragIn are the parameters of mouse_drag.
+type MouseDragIn struct {
+	FromX      float64 `json:"from_x" jsonschema:"x of the press point"`
+	FromY      float64 `json:"from_y" jsonschema:"y of the press point"`
+	ToX        float64 `json:"to_x" jsonschema:"x of the release point"`
+	ToY        float64 `json:"to_y" jsonschema:"y of the release point"`
+	Button     string  `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+}
+
+// MouseDragOut reports the drag.
+type MouseDragOut struct {
+	FromScreenX int    `json:"from_screen_x"`
+	FromScreenY int    `json:"from_screen_y"`
+	ToScreenX   int    `json:"to_screen_x"`
+	ToScreenY   int    `json:"to_screen_y"`
+	Button      string `json:"button"`
+	Target      string `json:"target"`
+}
+
+// MouseDrag presses, moves and releases.
+func (s *Server) MouseDrag(ctx context.Context, _ *mcp.CallToolRequest, in MouseDragIn) (*mcp.CallToolResult, MouseDragOut, error) {
+	if err := s.writeGuard("mouse_drag"); err != nil {
+		return nil, MouseDragOut{}, err
+	}
+	fx, fy, _, err := s.resolve(in.FromX, in.FromY, in.CoordSpace, in.Monitor)
+	if err != nil {
+		return nil, MouseDragOut{}, err
+	}
+	tx, ty, _, err := s.resolve(in.ToX, in.ToY, in.CoordSpace, in.Monitor)
+	if err != nil {
+		return nil, MouseDragOut{}, err
+	}
+	button := platform.MouseButton(in.Button)
+	if button == "" {
+		button = platform.ButtonLeft
+	}
+	target := s.describeTarget(ctx)
+	if err := s.Desktop.DragFromTo(ctx, fx, fy, tx, ty, button, 0); err != nil {
+		return nil, MouseDragOut{}, err
+	}
+	s.Logf("mouse_drag from=(%d,%d) to=(%d,%d) button=%s coords=%s target=%q",
+		fx, fy, tx, ty, button, describeIn(in.CoordSpace), target)
+	return nil, MouseDragOut{FromScreenX: fx, FromScreenY: fy, ToScreenX: tx, ToScreenY: ty, Button: string(button), Target: target}, nil
+}
+
+// MouseScrollIn are the parameters of mouse_scroll.
+type MouseScrollIn struct {
+	X          float64 `json:"x" jsonschema:"x of the point to scroll over"`
+	Y          float64 `json:"y" jsonschema:"y of the point to scroll over"`
+	Delta      int     `json:"delta" jsonschema:"wheel notches; positive scrolls up (away from you), negative scrolls down"`
+	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+}
+
+// MouseScrollOut reports the scroll.
+type MouseScrollOut struct {
+	ScreenX int    `json:"screen_x"`
+	ScreenY int    `json:"screen_y"`
+	Delta   int    `json:"delta"`
+	Target  string `json:"target"`
+}
+
+// MouseScroll moves and turns the wheel.
+func (s *Server) MouseScroll(ctx context.Context, _ *mcp.CallToolRequest, in MouseScrollIn) (*mcp.CallToolResult, MouseScrollOut, error) {
+	if err := s.writeGuard("mouse_scroll"); err != nil {
+		return nil, MouseScrollOut{}, err
+	}
+	sx, sy, _, err := s.resolve(in.X, in.Y, in.CoordSpace, in.Monitor)
+	if err != nil {
+		return nil, MouseScrollOut{}, err
+	}
+	target := s.describeTarget(ctx)
+	if err := s.Desktop.ScrollAt(ctx, sx, sy, in.Delta); err != nil {
+		return nil, MouseScrollOut{}, err
+	}
+	s.Logf("mouse_scroll screen=(%d,%d) delta=%d from=(%s) target=%q",
+		sx, sy, in.Delta, describeIn(in.CoordSpace), target)
+	return nil, MouseScrollOut{ScreenX: sx, ScreenY: sy, Delta: in.Delta, Target: target}, nil
+}
+
+// TypeTextIn are the parameters of type_text.
+type TypeTextIn struct {
+	Text string `json:"text" jsonschema:"the string to type; any script, including Chinese and emoji"`
+}
+
+// TypeTextOut reports how much was typed.
+type TypeTextOut struct {
+	Chars  int    `json:"chars"`
+	Chunks int    `json:"chunks"`
+	Target string `json:"target"`
+}
+
+// TypeText types a string.
+//
+// The text is sent in chunks with the stop checked between them. That is what
+// makes the plan's "a stop interrupts the operation in progress" true for typing:
+// SendInput is synchronous, so the finest granularity available is between calls,
+// and one call for a 5000-character string would ignore a stop for seconds.
+func (s *Server) TypeText(ctx context.Context, _ *mcp.CallToolRequest, in TypeTextIn) (*mcp.CallToolResult, TypeTextOut, error) {
+	if err := s.writeGuard("type_text"); err != nil {
+		return nil, TypeTextOut{}, err
+	}
+	if in.Text == "" {
+		return nil, TypeTextOut{}, fmt.Errorf("text is empty; nothing to type")
+	}
+	target := s.describeTarget(ctx)
+	chunks := splitRunes(in.Text, MaxTextChunk)
+	for i, chunk := range chunks {
+		// Re-check before every chunk: this is the interruption point.
+		if err := s.State.BeforeWrite("type_text"); err != nil {
+			s.Logf("type_text interrupted after %d of %d chunks target=%q", i, len(chunks), target)
+			return nil, TypeTextOut{}, fmt.Errorf("typing stopped after %d of %d chunks: %w", i, len(chunks), err)
+		}
+		if err := s.Desktop.TypeText(ctx, chunk); err != nil {
+			return nil, TypeTextOut{}, err
+		}
+	}
+	// The log records the length and the target, never the text itself.
+	s.Logf("type_text chars=%d chunks=%d target=%q", len([]rune(in.Text)), len(chunks), target)
+	return nil, TypeTextOut{Chars: len([]rune(in.Text)), Chunks: len(chunks), Target: target}, nil
+}
+
+// PressKeyIn are the parameters of press_key.
+type PressKeyIn struct {
+	Key string `json:"key" jsonschema:"one chord, e.g. \"ctrl+shift+esc\", \"alt+f4\", \"enter\", \"win+r\"" `
+}
+
+// PressKeyOut reports the chord that was sent.
+type PressKeyOut struct {
+	Key    string `json:"key"`
+	Target string `json:"target"`
+}
+
+// PressKey sends one chord.
+//
+// The chord is parsed BEFORE the stop check and then compared against the
+// emergency bindings, because of a hole a RegisterHotKey design otherwise leaves
+// wide open: the system delivers WM_HOTKEY for injected input exactly as it does
+// for a person's fingers. Without this refusal, the AI could call
+// press_key("ctrl+alt+home") and clear the stop it is not allowed to clear —
+// making the whole mechanism decorative in the one scenario it exists for.
+//
+// The comparison is against the CURRENT bindings, read from the live config, so a
+// person changing the chords moves the refusal with them.
+func (s *Server) PressKey(ctx context.Context, _ *mcp.CallToolRequest, in PressKeyIn) (*mcp.CallToolResult, PressKeyOut, error) {
+	if strings.TrimSpace(in.Key) == "" {
+		return nil, PressKeyOut{}, fmt.Errorf("key is empty; pass one chord such as \"ctrl+shift+esc\"")
+	}
+	chord, err := keyspec.Parse(in.Key)
+	if err != nil {
+		return nil, PressKeyOut{}, err
+	}
+	if role, reserved := s.isReserved(chord); reserved {
+		s.Logf("press_key refused: %q is the emergency %s chord", chord.Name, role)
+		return nil, PressKeyOut{}, fmt.Errorf(
+			"%q is the emergency %s chord and cannot be synthesised: the system delivers a global hotkey "+
+				"for injected input too, so sending it would clear the stop from inside a tool. "+
+				"Ask the person to press it, or to change it in the control panel if it clashes with something you need.",
+			chord.Name, role)
+	}
+	if err := s.writeGuard("press_key"); err != nil {
+		return nil, PressKeyOut{}, err
+	}
+	target := s.describeTarget(ctx)
+	if err := s.Desktop.PressKey(ctx, in.Key); err != nil {
+		return nil, PressKeyOut{}, err
+	}
+	s.Logf("press_key key=%q target=%q", in.Key, target)
+	return nil, PressKeyOut{Key: in.Key, Target: target}, nil
+}
+
+// splitRunes splits a string into chunks of at most n runes, never breaking a
+// character in half. Chunking by byte would cut a multi-byte character across two
+// SendInput calls and deliver two half-characters.
+func splitRunes(s string, n int) []string {
+	if n <= 0 {
+		return []string{s}
+	}
+	runes := []rune(s)
+	if len(runes) <= n {
+		return []string{s}
+	}
+	out := make([]string, 0, (len(runes)+n-1)/n)
+	for start := 0; start < len(runes); start += n {
+		end := start + n
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out = append(out, string(runes[start:end]))
+	}
+	return out
+}
+
+// describeIn names the coordinate space in a log line, so a person reading it
+// knows whether the numbers came from a screenshot or were given as pixels.
+func describeIn(space string) string {
+	if space == "screen" {
+		return "screen"
+	}
+	return "model"
+}

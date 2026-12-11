@@ -1,0 +1,5 @@
+# Keep line endings predictable across platforms.
+* text=auto eol=lf
+*.exe binary
+*.png binary
+*.7z binary

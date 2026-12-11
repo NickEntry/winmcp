@@ -1,0 +1,765 @@
+//go:build windows
+
+package platform
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-mswin/screencapture"
+
+	"winmcp/internal/coord"
+	"winmcp/internal/keyspec"
+)
+
+// desktop is the Windows implementation of [Desktop].
+type desktop struct {
+	mu sync.Mutex
+	// streams caches live capture streams per (monitor, backend) so repeated
+	// screenshots do not pay for device creation every time.
+	streams map[streamKey]*screencapture.Stream
+	// sawContent records which streams have ever delivered a frame with more than
+	// one colour in it. See captureOnce for why that matters.
+	sawContent map[streamKey]bool
+	// dxgiEmptyAt records when duplication last returned a frame with no content on
+	// a monitor, so the next "auto" capture can go straight to GDI. It expires — see
+	// shouldSkipDXGI — or one fullscreen session would pin the process to GDI.
+	dxgiEmptyAt map[int]time.Time
+}
+
+type streamKey struct {
+	monitor int
+	backend screencapture.Backend
+}
+
+// New returns the Windows desktop backend.
+//
+// Every Win32 export this build needs is resolved here, before anything is served.
+// A missing or mis-bound function becomes a sentence naming it, instead of a panic
+// inside whichever goroutine touched it first.
+func New() (Desktop, error) {
+	if err := VerifyBindings(); err != nil {
+		return nil, err
+	}
+	return &desktop{
+		streams:     map[streamKey]*screencapture.Stream{},
+		sawContent:  map[streamKey]bool{},
+		dxgiEmptyAt: map[int]time.Time{},
+	}, nil
+}
+
+// Close releases every live capture stream.
+func (d *desktop) Close() error {
+	d.mu.Lock()
+	streams := d.streams
+	d.streams = map[streamKey]*screencapture.Stream{}
+	d.mu.Unlock()
+	var first error
+	for k, s := range streams {
+		if err := s.Close(); err != nil && first == nil {
+			first = fmt.Errorf("closing capture stream for monitor %d (%s): %w", k.monitor, k.backend, err)
+		}
+	}
+	return first
+}
+
+// Monitors lists the displays, primary first.
+func (d *desktop) Monitors(ctx context.Context) ([]Monitor, error) {
+	ds, err := screencapture.Displays(ctx)
+	if err != nil {
+		return nil, describeCaptureErr("listing displays", err)
+	}
+	out := make([]Monitor, 0, len(ds))
+	for i, m := range ds {
+		out = append(out, Monitor{
+			Index:       i,
+			Name:        m.DeviceName,
+			X:           m.Bounds.X,
+			Y:           m.Bounds.Y,
+			Width:       m.Bounds.W,
+			Height:      m.Bounds.H,
+			PixelWidth:  m.PixelWidth,
+			PixelHeight: m.PixelHeight,
+			DPI:         m.DPI,
+			Scale:       m.Scale(),
+			Primary:     m.Primary,
+			WorkX:       m.Work.X,
+			WorkY:       m.Work.Y,
+			WorkWidth:   m.Work.W,
+			WorkHeight:  m.Work.H,
+			Rotation:    m.Rotation.String(),
+		})
+	}
+	return out, nil
+}
+
+// parseBackend turns the tool's string into the package's enum. An unknown value
+// is an error rather than a silent default, because "backend": "wgx" is a typo
+// the caller wants to hear about.
+func parseBackend(s string) (screencapture.Backend, error) {
+	switch s {
+	case "", "auto":
+		return screencapture.BackendAuto, nil
+	case "dxgi", "duplication":
+		return screencapture.BackendDuplication, nil
+	case "gdi":
+		return screencapture.BackendGDI, nil
+	}
+	return 0, fmt.Errorf("unknown capture backend %q: use \"auto\", \"dxgi\" or \"gdi\"", s)
+}
+
+// backendName maps the enum to the name reported to the model.
+func backendName(b screencapture.Backend) Backend {
+	switch b {
+	case screencapture.BackendDuplication:
+		return BackendDuplication
+	case screencapture.BackendGDI:
+		return BackendGDI
+	}
+	return BackendNone
+}
+
+// describeCaptureErr adds context to a capture failure. The sentinels in
+// screencapture already say what went wrong; this says which operation hit it.
+func describeCaptureErr(op string, err error) error {
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+// selectDisplay resolves a monitor index, with a clear error for a stale one.
+func selectDisplay(ctx context.Context, index int) (screencapture.Display, int, error) {
+	ds, err := screencapture.Displays(ctx)
+	if err != nil {
+		return screencapture.Display{}, 0, describeCaptureErr("listing displays", err)
+	}
+	if len(ds) == 0 {
+		return screencapture.Display{}, 0, fmt.Errorf("no capturable display: the process has no interactive desktop (a service or a session-0 task cannot capture)")
+	}
+	if index < 0 {
+		// -1 means "the primary".
+		for i, m := range ds {
+			if m.Primary {
+				return m, i, nil
+			}
+		}
+		return ds[0], 0, nil
+	}
+	if index >= len(ds) {
+		return screencapture.Display{}, 0, fmt.Errorf("monitor_index %d is out of range: %d display(s) attached, indices 0..%d", index, len(ds), len(ds)-1)
+	}
+	return ds[index], index, nil
+}
+
+// Capture grabs one monitor.
+//
+// The backend is chosen in three steps, and the third one is what makes this work
+// on a machine running a fullscreen game:
+//
+//  1. Honour an explicit request. "dxgi" and "gdi" mean what they say.
+//  2. With "auto", try Desktop Duplication first: it is change-driven and cheaper.
+//  3. If duplication produced a frame with no content in it, try GDI before giving
+//     up. Duplication reads what DWM composited, so a fullscreen application whose
+//     swapchain sits outside the composition layer comes back black — a black frame
+//     is not a failure to duplication, it is a correct picture of an empty
+//     composition. GDI's BitBlt reads the display surface instead, which is where
+//     the game actually is.
+//
+// The result reports which backend produced the picture that is being returned, so
+// "why is this black" and "why is this sharp" both have an answer in the metadata.
+func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error) {
+	monitorIndex, maxEdge, showCursor := req.MonitorIndex, req.MaxEdge, req.ShowCursor
+	_ = showCursor
+	want, err := parseBackend(req.Backend)
+	if err != nil {
+		return nil, err
+	}
+	disp, index, err := selectDisplay(ctx, monitorIndex)
+	if err != nil {
+		return nil, err
+	}
+
+	// A monitor that recently produced an empty duplication frame goes straight to
+	// GDI: two captures per call is a cost worth paying once, not every time.
+	d.mu.Lock()
+	emptySince := d.dxgiEmptyAt[index]
+	d.mu.Unlock()
+	if shouldSkipDXGI(want, emptySince, time.Now()) {
+		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid); gerr == nil && !s.Uniform {
+			s.Note = "dxgi was returning empty frames on this monitor (a fullscreen application); using gdi"
+			return s, nil
+		}
+	}
+
+	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid)
+	if err != nil {
+		return nil, err
+	}
+
+	// A frame with content from duplication means it is working again, so the
+	// remembered skip is dropped; otherwise one fullscreen session would pin this
+	// monitor to GDI for the rest of the process's life.
+	d.mu.Lock()
+	if shouldClearDXGIEmpty(emptySince, shot.Uniform) {
+		delete(d.dxgiEmptyAt, index)
+	}
+	d.mu.Unlock()
+
+	if !shouldRetryWithGDI(want, shot.Uniform) {
+		return shot, nil
+	}
+
+	// Duplication gave a blank frame. On a machine running a fullscreen game that is
+	// the normal outcome, so the fallback runs before the caller ever sees it.
+	// Remember it per monitor so the next call does not pay for the blank attempt
+	// again; a frame with content clears the memory.
+	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid)
+	if ferr != nil {
+		// The duplication frame stands; its warning already says the capture may be
+		// empty, and the fallback failure is worth reporting alongside it.
+		shot.Note = strings.TrimSpace(shot.Note + fmt.Sprintf(
+			" (gdi fallback also failed: %v)", ferr))
+		return shot, nil
+	}
+	if fallback.Uniform {
+		return shot, nil
+	}
+	fallback.Note = "dxgi returned an empty frame (a fullscreen application, the secure desktop, or a locked session); fell back to gdi"
+	if shouldRememberDXGIEmpty(want, shot.Uniform) {
+		d.mu.Lock()
+		d.dxgiEmptyAt[index] = time.Now()
+		d.mu.Unlock()
+	}
+	return fallback, nil
+}
+
+// captureOnce performs one capture with one backend.
+func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool) (*Shot, error) {
+	// The capture is always taken at the monitor's native pixel size, and the
+	// downscale happens in Go afterwards.
+	//
+	// That is not laziness. Desktop Duplication cannot resample, so asking the
+	// stream for a smaller size forces GDI — which is exactly the backend that
+	// cannot see hardware-accelerated windows. Downscaling after the fact keeps
+	// duplication available, and it is the only arrangement where "downscale a
+	// Chrome window and still get pixels" is true.
+	opt := screencapture.Options{
+		Width:   disp.PixelWidth,
+		Height:  disp.PixelHeight,
+		FPS:     4,
+		Backend: want,
+		// Drawing the pointer forces GDI, because duplication delivers the cursor as
+		// separate metadata rather than compositing it. That is the right trade for
+		// what this is for: proving where the pointer actually is.
+		ShowsCursor: showCursor,
+	}
+	stream, err := d.streamFor(ctx, disp, index, want, opt)
+	if err != nil {
+		return nil, err
+	}
+
+	frame, err := grabFrame(ctx, stream)
+	if err != nil {
+		// A stream that died is dropped so the next call rebuilds it; keeping a
+		// broken one turns one failure into every failure.
+		d.dropStream(index, want)
+		return nil, err
+	}
+
+	img, err := frame.NRGBAOpaque()
+	if err != nil {
+		return nil, fmt.Errorf("converting the captured frame to an image: %w", err)
+	}
+	uniform := isUniform(img)
+
+	// A brand-new Desktop Duplication stream can hand back one blank frame before
+	// DWM has presented anything to it. The ring keeps the newest frame and a still
+	// desktop produces nothing new, so that blank frame would be returned forever —
+	// a permanently black screenshot on a healthy machine.
+	//
+	// So a blank frame from a stream that has never produced content is treated as
+	// the capture not having started yet: the stream is dropped and rebuilt next
+	// time. A blank frame from a stream that HAS produced content is real (a
+	// screensaver, a fullscreen black window) and is reported with the warning.
+	key := streamKey{monitor: index, backend: want}
+	d.mu.Lock()
+	hadContent := d.sawContent[key]
+	if !uniform {
+		d.sawContent[key] = true
+	}
+	d.mu.Unlock()
+	if uniform && !hadContent {
+		defer d.dropStream(index, want)
+	}
+
+	var out image.Image = img
+	if maxEdge > 0 {
+		out = downscale(img, maxEdge)
+	}
+	// The grid is drawn AFTER the downscale, so its labels are in the coordinate space
+	// of the image that is actually being returned. Drawing it before would label a
+	// 1920-wide picture with numbers the caller then uses against a 1280-wide one.
+	if grid {
+		out = DrawGrid(out, 0)
+	}
+
+	note := stream.Note()
+	actual := backendName(stream.Backend())
+	if want != screencapture.BackendAuto && actual != backendName(want) {
+		note = fmt.Sprintf("requested %s but %s ran", backendName(want), actual)
+	}
+
+	// The plan is built from the image the model is actually about to receive, not
+	// from the size that was requested, so the mapping and the picture can never
+	// disagree.
+	plan, err := coord.PlanFromSizes(index, disp.DeviceName,
+		coord.Rect{X: disp.Bounds.X, Y: disp.Bounds.Y, W: disp.Bounds.W, H: disp.Bounds.H},
+		disp.PixelWidth, disp.PixelHeight, out.Bounds().Dx(), out.Bounds().Dy())
+	if err != nil {
+		return nil, err
+	}
+
+	return &Shot{
+		Image:        out,
+		Width:        out.Bounds().Dx(),
+		Height:       out.Bounds().Dy(),
+		MonitorIndex: index,
+		MonitorName:  disp.DeviceName,
+		Bounds:       [4]int{disp.Bounds.X, disp.Bounds.Y, disp.Bounds.W, disp.Bounds.H},
+		NativeWidth:  disp.PixelWidth,
+		NativeHeight: disp.PixelHeight,
+		Backend:      actual,
+		Note:         note,
+		Uniform:      uniform,
+		CapturedAt:   time.Now().Format(time.RFC3339),
+		Plan:         plan,
+	}, nil
+}
+
+// streamFor returns a cached stream, creating one when the cache is empty or the
+// requested size changed (a resolution change, or a different downscale).
+func (d *desktop) streamFor(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, opt screencapture.Options) (*screencapture.Stream, error) {
+	key := streamKey{monitor: index, backend: want}
+	d.mu.Lock()
+	if s, ok := d.streams[key]; ok {
+		o := s.Options()
+		if o.Width == opt.Width && o.Height == opt.Height && s.Err() == nil {
+			d.mu.Unlock()
+			return s, nil
+		}
+	}
+	d.mu.Unlock()
+
+	// Close the stale one before replacing it so OS handles are not leaked
+	// across a resolution change.
+	d.dropStream(index, want)
+
+	stream, err := screencapture.CaptureDisplay(ctx, disp, opt)
+	if err != nil {
+		return nil, describeCaptureErr("starting the capture stream", err)
+	}
+	d.mu.Lock()
+	d.streams[key] = stream
+	d.mu.Unlock()
+	return stream, nil
+}
+
+// dropStream closes and forgets a cached stream, along with what it had proved about
+// itself.
+func (d *desktop) dropStream(index int, want screencapture.Backend) {
+	d.mu.Lock()
+	key := streamKey{monitor: index, backend: want}
+	s, ok := d.streams[key]
+	delete(d.streams, key)
+	delete(d.sawContent, key)
+	d.mu.Unlock()
+	if ok && s != nil {
+		s.Close()
+	}
+}
+
+// grabFrame returns the next usable frame.
+//
+// With Desktop Duplication a still desktop legitimately produces nothing, so the
+// last published frame is used when the wait times out. On a brand-new stream
+// there is no last frame, which is why the wait gets a real deadline before a
+// failure is reported: "nothing changed" and "capture never worked" must not come
+// back as the same thing.
+func grabFrame(ctx context.Context, stream *screencapture.Stream) (screencapture.Frame, error) {
+	if f, fresh := stream.Frame(); fresh && f.Valid() {
+		return f, nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if f, err := stream.WaitFrame(waitCtx); err == nil {
+		return f, nil
+	}
+	// Timed out: fall back to whatever is published, which on a live stream is
+	// the current desktop.
+	if last, _ := stream.Frame(); last.Valid() {
+		return last, nil
+	}
+	if cerr := stream.Err(); cerr != nil {
+		return screencapture.Frame{}, fmt.Errorf("capture failed: %w", cerr)
+	}
+	return screencapture.Frame{}, fmt.Errorf("no frame arrived within %s on a stream that has never delivered one", 1500*time.Millisecond)
+}
+
+// Cursor reads the pointer position.
+func (d *desktop) Cursor(context.Context) (Cursor, error) {
+	x, y, err := cursorPos()
+	if err != nil {
+		return Cursor{}, err
+	}
+	return Cursor{X: x, Y: y}, nil
+}
+
+// absolute converts a virtual-screen point to SendInput's 0..65535 space.
+func absolute(x, y int) (int32, int32) {
+	vx, vy, vw, vh := virtualScreen()
+	return coord.ScreenToAbsolute(x, y, coord.Rect{X: vx, Y: vy, W: vw, H: vh})
+}
+
+// moveEvent builds a MOUSEEVENTF_ABSOLUTE move over the whole virtual desktop.
+// Without MOUSEEVENTF_VIRTUALDESK the coordinates are relative to the primary
+// monitor only, and every click on a second screen lands somewhere else.
+func moveEvent(x, y int) winInput {
+	ax, ay := absolute(x, y)
+	var in winInput
+	in.setMouse(winMouseInput{
+		Dx:    ax,
+		Dy:    ay,
+		Flags: mouseMove | mouseAbsolute | mouseVirtualDesk,
+	})
+	return in
+}
+
+// MoveTo moves the pointer to a virtual-screen pixel.
+func (d *desktop) MoveTo(_ context.Context, x, y int) error {
+	return sendInputs([]winInput{moveEvent(x, y)})
+}
+
+// buttonFlags returns the down and up flags for a button.
+func buttonFlags(b MouseButton) (down, up uint32, err error) {
+	switch b {
+	case ButtonLeft, "":
+		return mouseLeftDown, mouseLeftUp, nil
+	case ButtonRight:
+		return mouseRightDown, mouseRightUp, nil
+	case ButtonMiddle:
+		return mouseMiddleDown, mouseMiddleUp, nil
+	}
+	return 0, 0, fmt.Errorf("unknown mouse button %q: use \"left\", \"right\" or \"middle\"", b)
+}
+
+// ClickHold is how long the button stays down between press and release.
+//
+// This is not politeness. A frame-driven application — a game, most obviously —
+// polls input once per frame and only sees the state at that moment. Sending the
+// press and the release in the same SendInput batch means the button is down and up
+// again before the next frame, so the application sees "not pressed" at every
+// sample and registers no click at all. A desktop app does not care, because it
+// reads a message queue where both events are still there.
+//
+// 40 ms is two to three frames at 60 Hz: long enough to be seen, short enough not to
+// feel like a long press.
+const ClickHold = 40 * time.Millisecond
+
+// ClickAt moves and clicks.
+//
+// The move is sent first and alone, so the click cannot land at a position the
+// pointer has not reached yet — splitting them is the classic "clicked the previous
+// location" bug on a loaded machine. Then each click is press, hold, release, as
+// separate batches.
+func (d *desktop) ClickAt(ctx context.Context, x, y int, button MouseButton, count int) error {
+	down, up, err := buttonFlags(button)
+	if err != nil {
+		return err
+	}
+	if count <= 0 {
+		count = 1
+	}
+	if count > 3 {
+		return fmt.Errorf("clicks=%d is more than a triple click; call the tool again for repeated clicking", count)
+	}
+	if err := sendInputs([]winInput{moveEvent(x, y)}); err != nil {
+		return err
+	}
+	for i := 0; i < count; i++ {
+		var dn, u winInput
+		dn.setMouse(winMouseInput{Flags: down})
+		u.setMouse(winMouseInput{Flags: up})
+		if err := sendInputs([]winInput{dn}); err != nil {
+			return err
+		}
+		if err := sleepCtx(ctx, ClickHold); err != nil {
+			// The button is down. Releasing before returning is not optional: a
+			// stuck button turns every later click into a drag.
+			_ = sendInputs([]winInput{u})
+			return err
+		}
+		if err := sendInputs([]winInput{u}); err != nil {
+			return err
+		}
+		// A double click needs a gap the application can see as two clicks rather
+		// than one long press.
+		if i < count-1 {
+			if err := sleepCtx(ctx, ClickHold); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// sleepCtx waits for d, or for the context to end, or for the emergency stop.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// DragFromTo presses at one point, moves in steps, and releases.
+//
+// The intermediate moves are not decoration: a drag that teleports from start to
+// end reads as a click with a stray release to many applications, because they
+// never see a button-held-and-moving sequence.
+func (d *desktop) DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, button MouseButton, steps int) error {
+	down, up, err := buttonFlags(button)
+	if err != nil {
+		return err
+	}
+	if steps <= 0 {
+		steps = 16
+	}
+	if steps > 128 {
+		steps = 128
+	}
+	// Each step is its own batch with a gap, for the same reason ClickAt holds the
+	// button: a frame-driven application that receives the whole drag in one batch
+	// never sees a button-down-and-moving sequence, and reads it as a stray click.
+	if err := sendInputs([]winInput{moveEvent(fromX, fromY)}); err != nil {
+		return err
+	}
+	var dn, u winInput
+	dn.setMouse(winMouseInput{Flags: down})
+	u.setMouse(winMouseInput{Flags: up})
+	if err := sendInputs([]winInput{dn}); err != nil {
+		return err
+	}
+	// A short pause after the press, so the application has a frame in which the
+	// button is down but nothing has moved yet.
+	stepDelay := DragStepDelay
+	if steps > 32 {
+		// Keep the whole gesture near two seconds regardless of step count.
+		stepDelay = (2 * time.Second) / time.Duration(steps)
+	}
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		x := fromX + int(float64(toX-fromX)*t+0.5)
+		y := fromY + int(float64(toY-fromY)*t+0.5)
+		if err := sendInputs([]winInput{moveEvent(x, y)}); err != nil {
+			_ = sendInputs([]winInput{u})
+			return err
+		}
+		if err := sleepCtx(ctx, stepDelay); err != nil {
+			_ = sendInputs([]winInput{u})
+			return err
+		}
+	}
+	return sendInputs([]winInput{u})
+}
+
+// DragStepDelay is the gap between the movement steps of a drag.
+const DragStepDelay = 15 * time.Millisecond
+
+// ScrollAt moves to a point and turns the wheel.
+//
+// A positive delta scrolls up, away from the user, which is the direction the
+// tool's description promises. One notch is 120 units, so the caller passes
+// notches and they are multiplied here.
+func (d *desktop) ScrollAt(_ context.Context, x, y, delta int) error {
+	if delta == 0 {
+		return fmt.Errorf("delta=0 would do nothing; pass a positive number to scroll up or a negative one to scroll down")
+	}
+	if delta > 100 || delta < -100 {
+		return fmt.Errorf("delta=%d is out of range; it is counted in wheel notches, so ±1..±20 is the useful range", delta)
+	}
+	events := []winInput{moveEvent(x, y)}
+	var wheel winInput
+	wheel.setMouse(winMouseInput{
+		MouseData: uint32(int32(delta * wheelDelta)),
+		Flags:     mouseWheel,
+	})
+	events = append(events, wheel)
+	return sendInputs(events)
+}
+
+// TypeText sends text as Unicode key events.
+//
+// KEYEVENTF_UNICODE bypasses the keyboard layout entirely: it delivers the
+// characters themselves, so Chinese, emoji and accented letters arrive intact on
+// any layout and no shift state is involved. Newlines become VK_RETURN because a
+// literal CR is not something any application types.
+func (d *desktop) TypeText(_ context.Context, text string) error {
+	if text == "" {
+		return fmt.Errorf("text is empty; nothing to type")
+	}
+	events := make([]winInput, 0, len(text)*2)
+	enterScan := uint16(mapVirtualKey(0x0D))
+	for _, u := range utf16Units(text) {
+		if u == '\r' {
+			continue // handled together with the following '\n'
+		}
+		if u == '\n' {
+			var down, up winInput
+			down.setKey(winKeybdInput{Vk: 0x0D, Scan: enterScan})
+			up.setKey(winKeybdInput{Vk: 0x0D, Scan: enterScan, Flags: keyUp})
+			events = append(events, down, up)
+			continue
+		}
+		var down, up winInput
+		down.setKey(winKeybdInput{Scan: u, Flags: keyUnicode})
+		up.setKey(winKeybdInput{Scan: u, Flags: keyUnicode | keyUp})
+		events = append(events, down, up)
+	}
+	// SendInput takes the whole array at once; chunking keeps the peak allocation
+	// bounded for a long string. The tool layer calls this once per chunk so the
+	// stop can be checked in between.
+	const chunk = 512
+	for start := 0; start < len(events); start += chunk {
+		end := start + chunk
+		if end > len(events) {
+			end = len(events)
+		}
+		if err := sendInputs(events[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// utf16Units converts a string to UTF-16 code units, which is what
+// KEYEVENTF_UNICODE carries. Characters outside the BMP (emoji, rare CJK) become
+// a surrogate pair, and sending them as two units is how Windows expects them.
+func utf16Units(s string) []uint16 {
+	out := make([]uint16, 0, len(s))
+	for _, r := range s {
+		if r < 0x10000 {
+			out = append(out, uint16(r))
+			continue
+		}
+		r -= 0x10000
+		out = append(out, uint16(0xD800+(r>>10)), uint16(0xDC00+(r&0x3FF)))
+	}
+	return out
+}
+
+// chordKeys splits a chord into its modifier keys, in the order they should go down,
+// and the key itself.
+type chordKey struct {
+	vk  uint32
+	ext bool
+}
+
+func chordParts(c keyspec.Chord) (mods []chordKey, main chordKey) {
+	for _, m := range []struct {
+		bit uint32
+		vk  uint32
+		ext bool
+	}{
+		{keyspec.ModCtrl, 0x11, false},
+		{keyspec.ModAlt, 0x12, false},
+		{keyspec.ModShift, 0x10, false},
+		{keyspec.ModWin, 0x5B, true},
+	} {
+		if c.Mods&m.bit != 0 {
+			mods = append(mods, chordKey{m.vk, m.ext})
+		}
+	}
+	return mods, chordKey{c.VK, c.Extended}
+}
+
+// keyEvent builds one KEYBDINPUT for a virtual key.
+func keyEvent(k chordKey, up bool) winInput {
+	var in winInput
+	var flags uint32
+	if k.ext {
+		flags |= keyExtended
+	}
+	if up {
+		flags |= keyUp
+	}
+	in.setKey(winKeybdInput{Vk: uint16(k.vk), Scan: uint16(mapVirtualKey(k.vk)), Flags: flags})
+	return in
+}
+
+// PressKey sends one chord: modifiers down, key down, key up, modifiers up.
+//
+// The modifiers are released in reverse order, which is what a person does and what
+// applications that track modifier state expect.
+func (d *desktop) PressKey(_ context.Context, chord string) error {
+	c, err := keyspec.Parse(chord)
+	if err != nil {
+		return err
+	}
+	mods, main := chordParts(c)
+	events := make([]winInput, 0, len(mods)*2+2)
+	for _, m := range mods {
+		events = append(events, keyEvent(m, false))
+	}
+	events = append(events, keyEvent(main, false), keyEvent(main, true))
+	for i := len(mods) - 1; i >= 0; i-- {
+		events = append(events, keyEvent(mods[i], true))
+	}
+	return sendInputs(events)
+}
+
+// KeyDown presses the modifiers and the key without releasing either.
+//
+// The whole thing goes in ONE SendInput call so an application cannot observe a moment
+// where the modifier is down and the key is not — which is a different, meaningless
+// state that some programs act on.
+func (d *desktop) KeyDown(_ context.Context, chord string) error {
+	c, err := keyspec.Parse(chord)
+	if err != nil {
+		return err
+	}
+	mods, main := chordParts(c)
+	events := make([]winInput, 0, len(mods)+1)
+	for _, m := range mods {
+		events = append(events, keyEvent(m, false))
+	}
+	events = append(events, keyEvent(main, false))
+	return sendInputs(events)
+}
+
+// KeyUp releases the key and then the modifiers, in that order.
+func (d *desktop) KeyUp(_ context.Context, chord string) error {
+	c, err := keyspec.Parse(chord)
+	if err != nil {
+		return err
+	}
+	mods, main := chordParts(c)
+	events := make([]winInput, 0, len(mods)+1)
+	events = append(events, keyEvent(main, true))
+	for i := len(mods) - 1; i >= 0; i-- {
+		events = append(events, keyEvent(mods[i], true))
+	}
+	return sendInputs(events)
+}
+
+// Foreground names the window that would receive input now.
+func (d *desktop) Foreground(context.Context) (string, error) {
+	return describeForeground(), nil
+}

@@ -1,0 +1,127 @@
+name: build
+
+# Cross-compiles from Linux: the build is pure Go with CGO disabled, so there is no
+# need for a Windows runner and this finishes in a fraction of the time.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # the release job attaches the zips to a tag
+
+env:
+  # Keep the toolchain honest: a build with a different patch release than go.mod
+  # asks for can produce a binary nobody can reproduce.
+  CGO_ENABLED: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l . )
+          if [ -n "$unformatted" ]; then
+            echo "these files are not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet (windows target)
+        run: GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: tests
+        run: go test ./...
+
+      - name: modules verified
+        run: go mod verify
+
+      # The notice file must describe the modules that are actually linked, and it must
+      # be regenerated rather than hand-edited. If a dependency was added without
+      # rerunning the script, the build fails here instead of shipping an incomplete
+      # attribution.
+      - name: third-party notices are current
+        run: |
+          ./scripts/gen-third-party-licenses.sh
+          if ! git diff --exit-code -- THIRD-PARTY-LICENSES.md; then
+            echo "::error::THIRD-PARTY-LICENSES.md is stale. Run scripts/gen-third-party-licenses.sh and commit the result."
+            exit 1
+          fi
+
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goarch: amd64
+            suffix: ""
+          - goarch: arm64
+            suffix: "-arm64"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: work out the version
+        id: v
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: build
+        run: |
+          go build -trimpath \
+            -ldflags "-s -w -X main.version=${{ steps.v.outputs.version }} -X main.buildStamp=$(date -u +%Y%m%d-%H%M%S)" \
+            -o winmcp${{ matrix.suffix }}.exe .
+
+      # The licenses travel WITH the binary, not only in the repository: the exe is a
+      # static link, so the third-party code is inside the artefact being distributed.
+      # Apache-2.0 requires a copy of its license to accompany that; MIT and BSD require
+      # their copyright notices to.
+      - name: stage the distribution
+        run: |
+          stage="winmcp-${{ steps.v.outputs.version }}-windows-${{ matrix.goarch }}"
+          mkdir -p "$stage"
+          mv winmcp${{ matrix.suffix }}.exe "$stage"/
+          cp LICENSE THIRD-PARTY-LICENSES.md README.md SECURITY.md "$stage"/
+          # A hash file so a download can be checked without trusting the release page.
+          (cd "$stage" && sha256sum winmcp${{ matrix.suffix }}.exe > winmcp.exe.sha256)
+          zip -r "$stage.zip" "$stage"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+
+      - name: upload the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: winmcp-windows-${{ matrix.goarch }}
+          path: ${{ env.STAGE }}.zip
+          if-no-files-found: error
+
+      - name: attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${GITHUB_REF#refs/tags/}" >/dev/null 2>&1 || \
+            gh release create "${GITHUB_REF#refs/tags/}" \
+              --title "winmcp ${GITHUB_REF#refs/tags/v}" \
+              --notes "Windows desktop control for MCP clients, with a human-only emergency stop.
+
+          Each zip contains \`winmcp.exe\` plus \`LICENSE\`, \`THIRD-PARTY-LICENSES.md\`, \`README.md\` and \`SECURITY.md\`.
+
+          Run it **as administrator** if the target windows are elevated — Windows silently discards input sent from a lower integrity level to a higher one."
+          gh release upload "${GITHUB_REF#refs/tags/}" "${{ env.STAGE }}.zip" --clobber

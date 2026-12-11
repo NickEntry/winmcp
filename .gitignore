@@ -1,0 +1,19 @@
+# Built binaries. Releases carry these; the repository does not.
+/dist/
+*.exe
+
+# Runtime state. winmcp.json holds the MCP access token: committing it would publish a
+# credential that lets anyone on the LAN read the screen and drive the pointer.
+winmcp.json
+winmcp.json.tmp
+*.log
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test artefacts
+*.test
+*.out

@@ -25,6 +25,13 @@ type MouseMoveIn struct {
 	DurationMs int `json:"duration_ms,omitempty" jsonschema:"move over this many milliseconds instead of teleporting. Suggested 250-450. The emergency stop interrupts it between steps"`
 	// Steps overrides the number of points.
 	Steps int `json:"steps,omitempty" jsonschema:"how many points the path has; omit to derive it from duration_ms at about one per 60Hz frame"`
+
+	// LandingJitter is how far from the target the pointer may end up.
+	//
+	// A pointer lands on the same pixel every time only if a program put it there. Three
+	// pixels of scatter is what aiming looks like, and every real UI tolerates it. Set 0
+	// to demand the exact pixel.
+	LandingJitter *float64 `json:"landing_jitter,omitempty" jsonschema:"how far from the target the pointer may end up, in pixels. DEFAULT 3: a hand does not land on the same pixel twice, and that scatter is what stops clicks looking synthetic. Set 0 to land exactly"`
 }
 
 // MouseMoveOut reports where the pointer went.
@@ -49,11 +56,16 @@ func (s *Server) MouseMove(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 		return nil, MouseMoveOut{}, err
 	}
 	target := s.describeTarget(ctx)
-	landed, err := s.movePointer(ctx, sx, sy, moveOptions{
+	mo := moveOptions{
 		Jitter:     in.Jitter,
 		DurationMs: in.DurationMs,
 		Steps:      in.Steps,
-	})
+	}
+	if in.LandingJitter != nil {
+		mo.LandingRadius = *in.LandingJitter
+		mo.landingSet = true
+	}
+	landed, err := s.movePointer(ctx, sx, sy, mo)
 	if err != nil {
 		return nil, MouseMoveOut{}, err
 	}
@@ -72,15 +84,16 @@ type MouseClickIn struct {
 	// is" rather than "the top-left corner". In a game with the pointer captured, that
 	// difference is the whole tool: there is no cursor to aim at, and a coordinate click
 	// either does nothing or drags the view away.
-	X          *float64 `json:"x,omitempty" jsonschema:"x coordinate on the last screenshot's image; OMIT to click where the pointer already is, which is what a game with the pointer captured needs"`
-	Y          *float64 `json:"y,omitempty" jsonschema:"y coordinate on the last screenshot's image; OMIT together with x to click in place"`
-	Button     string   `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
-	Clicks     *int     `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
-	HoldMs     int      `json:"hold_ms,omitempty" jsonschema:"hold the button down for this many milliseconds before releasing. Use 30-80 when a game misses the click: it polls input per frame and a down+up in the same instant can fall between two frames"`
-	Jitter     float64  `json:"jitter,omitempty" jsonschema:"sideways tremor along the approach in pixels, suggested 2-3. Only applies when x and y are given; the click itself still lands exactly on the target"`
-	DurationMs int      `json:"duration_ms,omitempty" jsonschema:"approach the target over this many milliseconds instead of teleporting; suggested 250-450"`
-	CoordSpace string   `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
-	Monitor    *int     `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+	X             *float64 `json:"x,omitempty" jsonschema:"x coordinate on the last screenshot's image; OMIT to click where the pointer already is, which is what a game with the pointer captured needs"`
+	Y             *float64 `json:"y,omitempty" jsonschema:"y coordinate on the last screenshot's image; OMIT together with x to click in place"`
+	Button        string   `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	Clicks        *int     `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
+	HoldMs        int      `json:"hold_ms,omitempty" jsonschema:"hold the button down for this many milliseconds before releasing. Use 30-80 when a game misses the click: it polls input per frame and a down+up in the same instant can fall between two frames"`
+	Jitter        float64  `json:"jitter,omitempty" jsonschema:"sideways tremor along the approach in pixels, suggested 2-3. Only applies when x and y are given"`
+	DurationMs    int      `json:"duration_ms,omitempty" jsonschema:"approach the target over this many milliseconds instead of teleporting; suggested 250-450"`
+	LandingJitter *float64 `json:"landing_jitter,omitempty" jsonschema:"how far from the target the click may land, in pixels. DEFAULT 3 — aiming has scatter, and a click on the identical pixel every time is the synthetic one. Set 0 to demand the exact pixel"`
+	CoordSpace    string   `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor       *int     `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
 }
 
 // MouseClickOut reports what was clicked.
@@ -134,15 +147,40 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 		}
 	}
 
-	if atCursor || in.HoldMs > 0 {
-		// Separate move, down, wait, up: the single batch is atomic and therefore cannot
-		// hold the button for the length of a frame.
-		if !atCursor {
-			if _, err := s.movePointer(ctx, sx, sy, moveOptions{
-				Jitter: in.Jitter, DurationMs: in.DurationMs,
-			}); err != nil {
+	mo := s.clickMoveOptions(in)
+	// Scatter is on unless the caller asked for the exact pixel. The atomic single-batch
+	// click cannot scatter: it moves to the target and clicks, which by construction lands
+	// on the pixel. So "default human" and "one atomic call" are mutually exclusive, and
+	// the default wins.
+	scatter := !mo.landingSet || mo.LandingRadius > 0
+	needsSteps := in.HoldMs > 0 || in.Jitter > 0 || in.DurationMs > 0 || scatter
+
+	switch {
+	case atCursor:
+		// No movement at all: there is no landing to scatter.
+		hold := time.Duration(in.HoldMs) * time.Millisecond
+		for i := 0; i < count; i++ {
+			if err := s.Desktop.MouseDown(ctx, button); err != nil {
 				return nil, MouseClickOut{}, err
 			}
+			if hold > 0 {
+				select {
+				case <-time.After(hold):
+				case <-ctx.Done():
+					_ = s.Desktop.MouseUp(ctx, button)
+					return nil, MouseClickOut{}, ctx.Err()
+				}
+			}
+			if err := s.Desktop.MouseUp(ctx, button); err != nil {
+				return nil, MouseClickOut{}, err
+			}
+		}
+
+	case needsSteps:
+		// Move first, then click in place: the arrival is what should look like a hand;
+		// the button press must land where the pointer actually is.
+		if _, err := s.movePointer(ctx, sx, sy, mo); err != nil {
+			return nil, MouseClickOut{}, err
 		}
 		hold := time.Duration(in.HoldMs) * time.Millisecond
 		for i := 0; i < count; i++ {
@@ -161,24 +199,13 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 				return nil, MouseClickOut{}, err
 			}
 		}
-	} else if in.Jitter > 0 || in.DurationMs > 0 {
-		// A humanised approach, then the click in place: the arrival is what should look
-		// like a hand, not the button press, which must land on the pixel.
-		if _, err := s.movePointer(ctx, sx, sy, moveOptions{
-			Jitter: in.Jitter, DurationMs: in.DurationMs,
-		}); err != nil {
+
+	default:
+		// landing_jitter was explicitly 0 and nothing else was asked for: one atomic batch
+		// that moves and clicks together, which cannot be interrupted between the two.
+		if err := s.Desktop.ClickAt(ctx, sx, sy, button, count); err != nil {
 			return nil, MouseClickOut{}, err
 		}
-		for i := 0; i < count; i++ {
-			if err := s.Desktop.MouseDown(ctx, button); err != nil {
-				return nil, MouseClickOut{}, err
-			}
-			if err := s.Desktop.MouseUp(ctx, button); err != nil {
-				return nil, MouseClickOut{}, err
-			}
-		}
-	} else if err := s.Desktop.ClickAt(ctx, sx, sy, button, count); err != nil {
-		return nil, MouseClickOut{}, err
 	}
 	where := fmt.Sprintf("screen=(%d,%d)", sx, sy)
 	if atCursor {

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -158,8 +159,13 @@ func TestMCPEndToEnd(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("mouse_click returned an error: %v", contentText(res))
 	}
-	if got := fd.lastWrite(); got != "click(640,360,left,1)" {
-		t.Errorf("backend call = %q", got)
+	// The default landing scatter means the pointer arrives within a few pixels rather
+	// than exactly on the pixel, so this asserts the promise instead of an exact string.
+	fd.mu.Lock()
+	landed := fd.cursor
+	fd.mu.Unlock()
+	if d := humanizeDistance(landed.X, landed.Y, 640, 360); d > 3 {
+		t.Errorf("landed %d px from (640,360), want within 3", d)
 	}
 
 	// ---- the stop, over the wire ----
@@ -265,4 +271,10 @@ func contentTypes(res *mcp.CallToolResult) string {
 		}
 	}
 	return strings.Join(parts, ",")
+}
+
+// humanizeDistance is the pixel distance between two points.
+func humanizeDistance(ax, ay, bx, by int) int {
+	dx, dy := ax-bx, ay-by
+	return int(math.Round(math.Hypot(float64(dx), float64(dy))))
 }

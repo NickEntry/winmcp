@@ -17,6 +17,15 @@ type moveOptions struct {
 	DurationMs int
 	// Steps overrides the point count; zero derives it from DurationMs.
 	Steps int
+	// LandingRadius is how far from the target the pointer may end up, in pixels.
+	//
+	// It defaults to humanize.DefaultLandingRadius rather than zero because landing on the
+	// identical pixel every time is the thing that looks synthetic. Zero means "put it
+	// exactly there", which is what a caller wants when clicking a one-pixel target.
+	LandingRadius float64
+	// landingSet records that the caller gave the value explicitly, so that zero can mean
+	// "exact" instead of "unset".
+	landingSet bool
 }
 
 // Bounds.
@@ -51,15 +60,35 @@ func (s *Server) movePointer(ctx context.Context, tx, ty int, o moveOptions) (in
 		return 0, fmt.Errorf("duration_ms=%d is outside 0..%d; a longer move should be several calls", o.DurationMs, maxMoveDuration)
 	}
 
+	radius := humanize.DefaultLandingRadius
+	if o.landingSet {
+		radius = o.LandingRadius
+	}
+	if radius < 0 {
+		return 0, fmt.Errorf("landing_jitter=%.1f is negative; it is a radius, not a direction", radius)
+	}
+	if radius > 20 {
+		return 0, fmt.Errorf("landing_jitter=%.1f is beyond the 20 pixel limit; that is missing on purpose", radius)
+	}
+
+	// The landing point: the target, scattered by the amount a hand would scatter it.
+	// Everything below aims at this point, and the reported error is measured against the
+	// REQUESTED target, so the caller can see the scatter they were promised.
+	landX, landY := tx, ty
+	if radius > 0 {
+		dx, dy := humanize.EndpointOffset(radius, nil)
+		landX, landY = tx+dx, ty+dy
+	}
+
 	// The plain case: one move, and the OS lands where it was told.
 	if o.DurationMs == 0 && o.Jitter == 0 {
-		if err := s.Desktop.MoveTo(ctx, tx, ty); err != nil {
+		if err := s.Desktop.MoveTo(ctx, landX, landY); err != nil {
 			return 0, err
 		}
 		return s.landingError(ctx, tx, ty), nil
 	}
 
-	from := humanize.Point{X: tx, Y: ty}
+	from := humanize.Point{X: landX, Y: landY}
 	if c, err := s.Desktop.Cursor(ctx); err == nil {
 		from = humanize.Point{X: c.X, Y: c.Y}
 	}
@@ -75,7 +104,7 @@ func (s *Server) movePointer(ctx context.Context, tx, ty int, o moveOptions) (in
 		steps = 240
 	}
 
-	path := humanize.Path(from, humanize.Point{X: tx, Y: ty}, humanize.Options{
+	path := humanize.Path(from, humanize.Point{X: landX, Y: landY}, humanize.Options{
 		Steps:  steps,
 		Jitter: o.Jitter,
 		RNG:    rand.New(rand.NewSource(time.Now().UnixNano())),
@@ -106,8 +135,9 @@ func (s *Server) movePointer(ctx context.Context, tx, ty int, o moveOptions) (in
 		}
 	}
 
-	// Unconditional final correction, in the same call, after the last paced sleep.
-	if err := s.Desktop.MoveTo(ctx, tx, ty); err != nil {
+	// Unconditional final correction to the landing point, in the same call, after the
+	// last paced sleep. Not to the target: the scatter is the intent.
+	if err := s.Desktop.MoveTo(ctx, landX, landY); err != nil {
 		return 0, err
 	}
 	return s.landingError(ctx, tx, ty), nil
@@ -120,4 +150,14 @@ func (s *Server) landingError(ctx context.Context, tx, ty int) int {
 		return -1 // unknown, not zero: zero would be a lie
 	}
 	return humanize.Distance(humanize.Point{X: c.X, Y: c.Y}, humanize.Point{X: tx, Y: ty})
+}
+
+// clickMoveOptions turns a click's parameters into a move.
+func (s *Server) clickMoveOptions(in MouseClickIn) moveOptions {
+	mo := moveOptions{Jitter: in.Jitter, DurationMs: in.DurationMs}
+	if in.LandingJitter != nil {
+		mo.LandingRadius = *in.LandingJitter
+		mo.landingSet = true
+	}
+	return mo
 }

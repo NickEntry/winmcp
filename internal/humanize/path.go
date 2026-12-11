@@ -141,3 +141,50 @@ func easeInOut(t float64) float64 {
 func Distance(a, b Point) int {
 	return int(math.Hypot(float64(a.X-b.X), float64(a.Y-b.Y)))
 }
+
+// DefaultLandingRadius is the offset a person's click normally has, in pixels.
+//
+// It is not slop to be minimised — it is what aiming looks like. A pointer that lands
+// on the exact same pixel every time is the synthetic one; a few pixels of scatter is
+// the signature of a hand, and every real UI is built to tolerate it.
+const DefaultLandingRadius = 3.0
+
+// EndpointOffset returns a random offset within radius pixels of the origin, for a
+// landing point that should look aimed rather than computed.
+//
+// The distribution is concentrated near the centre and falls off toward the edge, which
+// is how aiming error behaves: you usually hit close to where you meant to, and the full
+// radius is the occasional miss. A uniform disc would put as many landings on the rim as
+// anywhere else, which reads as a pattern rather than as a hand.
+//
+// A radius of zero returns no offset at all, which is the "I want this exact" path.
+func EndpointOffset(radius float64, rng *rand.Rand) (int, int) {
+	if radius <= 0 {
+		return 0, 0
+	}
+	if rng == nil {
+		rng = rand.New(rand.NewSource(rand.Int63()))
+	}
+	// Sampled directly on the integer grid, then rejected if outside the radius.
+	//
+	// Rounding a polar offset per axis does not keep the bound: an offset of
+	// (-1, 3) has length 3.16, so a "3 pixel radius" would quietly admit 3.16. Rejection
+	// is the only form that makes the promise exactly true on whole pixels.
+	sigma := radius / 2.5
+	for attempt := 0; attempt < 64; attempt++ {
+		dx := int(math.Round(rng.NormFloat64() * sigma))
+		dy := int(math.Round(rng.NormFloat64() * sigma))
+		if math.Hypot(float64(dx), float64(dy)) <= radius {
+			return dx, dy
+		}
+	}
+	// A radius under one pixel can only ever be zero; and 64 rejections in a row means
+	// the radius is degenerate in some way we did not anticipate. Landing exactly is the
+	// safe failure.
+	return 0, 0
+}
+
+// WithinRadius reports whether a landing is inside the promised radius.
+func WithinRadius(landed, target Point, radius int) bool {
+	return Distance(landed, target) <= radius
+}

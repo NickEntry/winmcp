@@ -145,3 +145,61 @@ func TestEaseInOutIsSlowerAtTheEnds(t *testing.T) {
 		t.Errorf("steps first=%d middle=%d last=%d; the middle should be the fastest", first, middle, last)
 	}
 }
+
+// The default landing scatter has to be real (otherwise it does nothing) and bounded
+// (otherwise "within 3 pixels" is false).
+func TestEndpointOffsetStaysWithinRadius(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	const radius = 3.0
+	worst := 0.0
+	for i := 0; i < 5000; i++ {
+		dx, dy := EndpointOffset(radius, rng)
+		d := math.Hypot(float64(dx), float64(dy))
+		if d > radius {
+			t.Fatalf("offset (%d,%d) is %.2f px out, beyond the %.0f px radius", dx, dy, d, radius)
+		}
+		if d > worst {
+			worst = d
+		}
+	}
+	if worst == 0 {
+		t.Fatal("no offset was ever produced")
+	}
+}
+
+// Concentrated near the centre, not spread evenly: an even disc reads as a pattern.
+func TestEndpointOffsetIsConcentrated(t *testing.T) {
+	rng := rand.New(rand.NewSource(4))
+	const radius = 3.0
+	inner, total := 0, 4000
+	for i := 0; i < total; i++ {
+		dx, dy := EndpointOffset(radius, rng)
+		if math.Hypot(float64(dx), float64(dy)) <= radius/2 {
+			inner++
+		}
+	}
+	// A quarter-disc would be 25%; a hand-like distribution should be clearly above it
+	// and clearly below "always dead centre".
+	share := float64(inner) / float64(total)
+	if share < 0.5 || share > 0.95 {
+		t.Errorf("%.0f%% of landings were within half the radius; want a middle-heavy spread", share*100)
+	}
+}
+
+func TestEndpointOffsetZeroRadius(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		if dx, dy := EndpointOffset(0, nil); dx != 0 || dy != 0 {
+			t.Fatalf("radius 0 produced an offset (%d,%d)", dx, dy)
+		}
+	}
+}
+
+func TestWithinRadius(t *testing.T) {
+	target := Point{100, 100}
+	if !WithinRadius(Point{103, 100}, target, 3) {
+		t.Error("3 px away reported outside a 3 px radius")
+	}
+	if WithinRadius(Point{104, 100}, target, 3) {
+		t.Error("4 px away reported inside a 3 px radius")
+	}
+}

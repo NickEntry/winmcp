@@ -514,8 +514,9 @@ func TestMouseMoveReportsLandingError(t *testing.T) {
 // miss by a few pixels.
 func TestHumanizedMoveEndsOnTarget(t *testing.T) {
 	s, fd, _ := newTestServer(t)
+	zero := 0.0
 	_, out, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
-		X: 800, Y: 600, CoordSpace: "screen", Jitter: 3, DurationMs: 120,
+		X: 800, Y: 600, CoordSpace: "screen", Jitter: 3, DurationMs: 120, LandingJitter: &zero,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -570,5 +571,89 @@ func TestHumanizedMoveStopsMidGesture(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("took %s to notice the stop", elapsed)
+	}
+}
+
+// The landing scatter is the default, because a pointer that hits the identical pixel
+// every time is the synthetic one. It has to be real, and it has to stay inside the
+// promised radius.
+func TestDefaultLandingScatter(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	outside := 0
+	for i := 0; i < 40; i++ {
+		_, out, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
+			X: 900, Y: 500, CoordSpace: "screen",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.LandingErrorPx > 3 {
+			t.Errorf("landed %d px from the target, beyond the 3 px radius", out.LandingErrorPx)
+		}
+		if out.LandingErrorPx > 0 {
+			outside++
+		}
+	}
+	if outside == 0 {
+		t.Error("every landing was pixel-perfect; the default scatter is not happening")
+	}
+	_ = fd
+}
+
+// Zero turns it off, and the caller gets the exact pixel.
+func TestLandingJitterZeroIsExact(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	zero := 0.0
+	for i := 0; i < 10; i++ {
+		out, err := func() (MouseMoveOut, error) {
+			_, o, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
+				X: 700, Y: 400, CoordSpace: "screen", LandingJitter: &zero,
+			})
+			return o, err
+		}()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.LandingErrorPx != 0 {
+			t.Fatalf("landing_jitter=0 landed %d px off", out.LandingErrorPx)
+		}
+	}
+	if got := fd.lastWrite(); got != "move(700,400)" {
+		t.Errorf("last backend call = %q", got)
+	}
+}
+
+// An explicit radius is honoured as a bound, not as a suggestion.
+func TestLandingJitterHonoursRadius(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	r := 6.0
+	worst := 0
+	for i := 0; i < 60; i++ {
+		_, out, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
+			X: 1200, Y: 800, CoordSpace: "screen", LandingJitter: &r,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.LandingErrorPx > worst {
+			worst = out.LandingErrorPx
+		}
+	}
+	if worst > 6 {
+		t.Errorf("worst landing %d px, beyond the requested 6", worst)
+	}
+	if worst == 0 {
+		t.Error("a 6 px radius never scattered at all")
+	}
+}
+
+func TestLandingJitterRejectsNonsense(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	neg, big := -1.0, 999.0
+	if _, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen", LandingJitter: &neg}); err == nil {
+		t.Error("negative radius accepted")
+	}
+	if _, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen", LandingJitter: &big}); err == nil {
+		t.Error("999 px radius accepted")
 	}
 }

@@ -89,7 +89,14 @@ func (f *fakeDesktop) record(s string) error {
 }
 
 func (f *fakeDesktop) MoveTo(_ context.Context, x, y int) error {
-	return f.record(fmt.Sprintf("move(%d,%d)", x, y))
+	if err := f.record(fmt.Sprintf("move(%d,%d)", x, y)); err != nil {
+		return err
+	}
+	// Track the cursor, so landing_error_px is measured rather than always stale.
+	f.mu.Lock()
+	f.cursor = platform.Cursor{X: x, Y: y}
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeDesktop) MoveRelative(_ context.Context, dx, dy, steps int) error {
@@ -105,7 +112,13 @@ func (f *fakeDesktop) MouseUp(_ context.Context, b platform.MouseButton) error {
 }
 
 func (f *fakeDesktop) ClickAt(_ context.Context, x, y int, b platform.MouseButton, n int) error {
-	return f.record(fmt.Sprintf("click(%d,%d,%s,%d)", x, y, b, n))
+	if err := f.record(fmt.Sprintf("click(%d,%d,%s,%d)", x, y, b, n)); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.cursor = platform.Cursor{X: x, Y: y}
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeDesktop) DragFromTo(_ context.Context, fx, fy, tx, ty int, b platform.MouseButton, steps int) error {
@@ -495,7 +508,10 @@ func TestClickUsesModelCoordinates(t *testing.T) {
 	}
 	// Model (640, 360) is the centre of a 1280x720 image of a 2560x1440 monitor,
 	// so it must be (1280, 720) on screen.
-	_, out, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(640), Y: fptr(360)})
+	// landing_jitter=0 keeps this test about the coordinate mapping rather than about the
+	// scatter, which has its own tests.
+	zero := 0.0
+	_, out, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(640), Y: fptr(360), LandingJitter: &zero})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +529,8 @@ func TestClickScreenSpaceSkipsThePlan(t *testing.T) {
 	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(10)}); !errors.Is(err, platform.ErrNoPlan) {
 		t.Fatalf("click without a screenshot = %v, want ErrNoPlan", err)
 	}
-	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(20), CoordSpace: "screen"}); err != nil {
+	zero := 0.0
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(20), CoordSpace: "screen", LandingJitter: &zero}); err != nil {
 		t.Fatalf("click in screen space: %v", err)
 	}
 	if got := fd.lastWrite(); got != "click(10,20,left,1)" {
@@ -584,7 +601,8 @@ func TestScrollPassesDelta(t *testing.T) {
 func TestClickButtonAndCount(t *testing.T) {
 	s, fd, _ := newTestServer(t)
 	two := 2
-	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(5), Y: fptr(5), Button: "right", Clicks: &two, CoordSpace: "screen"}); err != nil {
+	zero := 0.0
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(5), Y: fptr(5), Button: "right", Clicks: &two, CoordSpace: "screen", LandingJitter: &zero}); err != nil {
 		t.Fatal(err)
 	}
 	if got := fd.lastWrite(); got != "click(5,5,right,2)" {

@@ -18,6 +18,13 @@ type MouseMoveIn struct {
 	Y          float64 `json:"y" jsonschema:"y coordinate; by default on the last screenshot's image"`
 	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default, coordinates on the last screenshot) or \"screen\" (physical pixels)"`
 	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to; omit for the last one"`
+
+	// Jitter is the sideways tremor along the path, in pixels.
+	Jitter float64 `json:"jitter,omitempty" jsonschema:"sideways tremor along the path in pixels, to look like a hand rather than a teleport. Suggested 2-3. 0 is a straight eased move; nothing lands less accurately, the endpoint is exact either way"`
+	// DurationMs paces the movement.
+	DurationMs int `json:"duration_ms,omitempty" jsonschema:"move over this many milliseconds instead of teleporting. Suggested 250-450. The emergency stop interrupts it between steps"`
+	// Steps overrides the number of points.
+	Steps int `json:"steps,omitempty" jsonschema:"how many points the path has; omit to derive it from duration_ms at about one per 60Hz frame"`
 }
 
 // MouseMoveOut reports where the pointer went.
@@ -25,6 +32,11 @@ type MouseMoveOut struct {
 	ScreenX int    `json:"screen_x"`
 	ScreenY int    `json:"screen_y"`
 	Target  string `json:"target"`
+	// LandingErrorPx is how far the pointer actually ended up from the requested point,
+	// measured by reading it back. It is reported rather than assumed because the promise
+	// is "within 3 pixels", and a promise nobody checks is a hope.
+	LandingErrorPx int  `json:"landing_error_px"`
+	Humanized      bool `json:"humanized"`
 }
 
 // MouseMove moves the pointer.
@@ -37,11 +49,21 @@ func (s *Server) MouseMove(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 		return nil, MouseMoveOut{}, err
 	}
 	target := s.describeTarget(ctx)
-	if err := s.Desktop.MoveTo(ctx, sx, sy); err != nil {
+	landed, err := s.movePointer(ctx, sx, sy, moveOptions{
+		Jitter:     in.Jitter,
+		DurationMs: in.DurationMs,
+		Steps:      in.Steps,
+	})
+	if err != nil {
 		return nil, MouseMoveOut{}, err
 	}
-	s.Logf("mouse_move screen=(%d,%d) from=(%s) target=%q", sx, sy, describeIn(in.CoordSpace), target)
-	return nil, MouseMoveOut{ScreenX: sx, ScreenY: sy, Target: target}, nil
+	s.Logf("mouse_move screen=(%d,%d) jitter=%.1f duration=%dms landed_err=%dpx target=%q",
+		sx, sy, in.Jitter, in.DurationMs, landed, target)
+	return nil, MouseMoveOut{
+		ScreenX: sx, ScreenY: sy, Target: target,
+		LandingErrorPx: landed,
+		Humanized:      in.Jitter > 0 || in.DurationMs > 0,
+	}, nil
 }
 
 // MouseClickIn are the parameters of mouse_click.
@@ -55,6 +77,8 @@ type MouseClickIn struct {
 	Button     string   `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
 	Clicks     *int     `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
 	HoldMs     int      `json:"hold_ms,omitempty" jsonschema:"hold the button down for this many milliseconds before releasing. Use 30-80 when a game misses the click: it polls input per frame and a down+up in the same instant can fall between two frames"`
+	Jitter     float64  `json:"jitter,omitempty" jsonschema:"sideways tremor along the approach in pixels, suggested 2-3. Only applies when x and y are given; the click itself still lands exactly on the target"`
+	DurationMs int      `json:"duration_ms,omitempty" jsonschema:"approach the target over this many milliseconds instead of teleporting; suggested 250-450"`
 	CoordSpace string   `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
 	Monitor    *int     `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
 }
@@ -114,7 +138,9 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 		// Separate move, down, wait, up: the single batch is atomic and therefore cannot
 		// hold the button for the length of a frame.
 		if !atCursor {
-			if err := s.Desktop.MoveTo(ctx, sx, sy); err != nil {
+			if _, err := s.movePointer(ctx, sx, sy, moveOptions{
+				Jitter: in.Jitter, DurationMs: in.DurationMs,
+			}); err != nil {
 				return nil, MouseClickOut{}, err
 			}
 		}
@@ -130,6 +156,22 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 					_ = s.Desktop.MouseUp(ctx, button)
 					return nil, MouseClickOut{}, ctx.Err()
 				}
+			}
+			if err := s.Desktop.MouseUp(ctx, button); err != nil {
+				return nil, MouseClickOut{}, err
+			}
+		}
+	} else if in.Jitter > 0 || in.DurationMs > 0 {
+		// A humanised approach, then the click in place: the arrival is what should look
+		// like a hand, not the button press, which must land on the pixel.
+		if _, err := s.movePointer(ctx, sx, sy, moveOptions{
+			Jitter: in.Jitter, DurationMs: in.DurationMs,
+		}); err != nil {
+			return nil, MouseClickOut{}, err
+		}
+		for i := 0; i < count; i++ {
+			if err := s.Desktop.MouseDown(ctx, button); err != nil {
+				return nil, MouseClickOut{}, err
 			}
 			if err := s.Desktop.MouseUp(ctx, button); err != nil {
 				return nil, MouseClickOut{}, err

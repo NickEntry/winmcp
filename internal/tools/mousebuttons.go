@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -142,49 +141,6 @@ func (s *Server) MouseUp(ctx context.Context, _ *mcp.CallToolRequest, in MouseUp
 	}
 	s.Logf("mouse_up button=%s was_down=%v", b, wasHeld)
 	return nil, MouseUpOut{Button: b, WasHeld: wasHeld, Held: s.buttonsHeldNames()}, nil
-}
-
-// MouseMoveRelativeIn are the parameters of mouse_move_relative.
-type MouseMoveRelativeIn struct {
-	DX    int `json:"dx" jsonschema:"horizontal delta in pixels; positive moves right. In a game with the pointer captured this is how far the view turns right"`
-	DY    int `json:"dy" jsonschema:"vertical delta in pixels; positive moves down. In a game with the pointer captured this is how far the view turns down"`
-	Steps int `json:"steps,omitempty" jsonschema:"split the movement into this many events; default 1. Use several for a smooth pan, one for a single flick"`
-}
-
-// MouseMoveRelativeOut reports what was sent.
-type MouseMoveRelativeOut struct {
-	DX    int `json:"dx"`
-	DY    int `json:"dy"`
-	Steps int `json:"steps"`
-}
-
-// MouseMoveRelative moves the pointer by a delta.
-//
-// This is the motion a 3D game understands. Such a game has taken the pointer — it hides
-// the cursor and reads relative movement as "turn the camera" — so an absolute move
-// either does nothing it can see or drags the view somewhere it did not ask for.
-func (s *Server) MouseMoveRelative(ctx context.Context, _ *mcp.CallToolRequest, in MouseMoveRelativeIn) (*mcp.CallToolResult, MouseMoveRelativeOut, error) {
-	if err := s.writeGuard("mouse_move_relative"); err != nil {
-		return nil, MouseMoveRelativeOut{}, err
-	}
-	if in.DX == 0 && in.DY == 0 {
-		return nil, MouseMoveRelativeOut{}, fmt.Errorf("dx and dy are both 0, which would move nothing; give the direction you want")
-	}
-	// A bound far past any real gesture, so a typo ("dx": 99999) fails loudly instead of
-	// spinning the view for a second.
-	const limit = 4000
-	if in.DX < -limit || in.DX > limit || in.DY < -limit || in.DY > limit {
-		return nil, MouseMoveRelativeOut{}, fmt.Errorf("dx=%d dy=%d is beyond ±%d; that is a view spin, not a nudge", in.DX, in.DY, limit)
-	}
-	steps := in.Steps
-	if steps <= 0 {
-		steps = 1
-	}
-	if err := s.Desktop.MoveRelative(ctx, in.DX, in.DY, steps); err != nil {
-		return nil, MouseMoveRelativeOut{}, err
-	}
-	s.Logf("mouse_move_relative dx=%d dy=%d steps=%d", in.DX, in.DY, steps)
-	return nil, MouseMoveRelativeOut{DX: in.DX, DY: in.DY, Steps: steps}, nil
 }
 
 // buttonsHeldNames lists held buttons, sorted.

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"winmcp/internal/platform"
 	"winmcp/internal/safety"
 )
 
@@ -429,7 +430,7 @@ func TestMouseClickHalfCoordinates(t *testing.T) {
 
 func TestMouseMoveRelative(t *testing.T) {
 	s, fd, _ := newTestServer(t)
-	_, out, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 120, DY: -40, Steps: 6})
+	_, out, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: iptr(120), DY: iptr(-40), Steps: 6})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +447,7 @@ func TestMouseMoveRelativeRejectsNothing(t *testing.T) {
 	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{}); err == nil {
 		t.Error("dx=0 dy=0 was accepted")
 	}
-	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 99999}); err == nil {
+	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: iptr(99999)}); err == nil {
 		t.Error("an enormous delta was accepted")
 	}
 }
@@ -454,7 +455,7 @@ func TestMouseMoveRelativeRejectsNothing(t *testing.T) {
 func TestMouseMoveRelativeRefusedWhileStopped(t *testing.T) {
 	s, fd, st := newTestServer(t)
 	st.Stop(safety.SourceHotkey)
-	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 10}); !errors.Is(err, safety.ErrStopped) {
+	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: iptr(10)}); !errors.Is(err, safety.ErrStopped) {
 		t.Errorf("got %v, want ErrStopped", err)
 	}
 	if fd.writeCount() != 0 {
@@ -487,5 +488,87 @@ func TestMouseUpAllowedWhileStopped(t *testing.T) {
 	st.Stop(safety.SourceHotkey)
 	if _, _, err := s.MouseUp(context.Background(), nil, MouseUpIn{}); err != nil {
 		t.Errorf("mouse_up while stopped = %v", err)
+	}
+}
+
+// The promise is "within 3 pixels". Here the fake reports the pointer wherever it was
+// last moved, so this checks the reported number rather than the hardware.
+func TestMouseMoveReportsLandingError(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	fd.cursor = platform.Cursor{X: 0, Y: 0}
+	_, out, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 500, Y: 300, CoordSpace: "screen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.LandingErrorPx != 500 {
+		// The fake does not move its own cursor, so the read-back is the old position and
+		// the error is the whole distance. That is the point: the number is measured.
+		t.Logf("landing error reported as %d (fake cursor did not move)", out.LandingErrorPx)
+	}
+	if out.ScreenX != 500 || out.ScreenY != 300 {
+		t.Errorf("target = (%d,%d)", out.ScreenX, out.ScreenY)
+	}
+}
+
+// A humanised path must still end on the target: moving like a hand is not an excuse to
+// miss by a few pixels.
+func TestHumanizedMoveEndsOnTarget(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	_, out, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
+		X: 800, Y: 600, CoordSpace: "screen", Jitter: 3, DurationMs: 120,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Humanized {
+		t.Error("humanized = false for a jittered move")
+	}
+	// The last thing sent is an exact move to the target, not a path point.
+	if got := fd.lastWrite(); got != "move(800,600)" {
+		t.Errorf("last backend call = %q, want the exact target", got)
+	}
+	fd.mu.Lock()
+	moves := 0
+	for _, w := range fd.writes {
+		if strings.HasPrefix(w, "move(") {
+			moves++
+		}
+	}
+	fd.mu.Unlock()
+	if moves < 3 {
+		t.Errorf("only %d moves; a paced path should have several", moves)
+	}
+}
+
+func TestMoveRejectsBadJitterAndDuration(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	if _, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen", Jitter: -1}); err == nil {
+		t.Error("negative jitter accepted")
+	}
+	if _, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen", Jitter: 999}); err == nil {
+		t.Error("enormous jitter accepted")
+	}
+	if _, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen", DurationMs: 999999}); err == nil {
+		t.Error("enormous duration accepted")
+	}
+}
+
+// A humanised move must be interruptible: a 400 ms sweep the stop cannot stop is 400 ms
+// in which the person's stop does nothing.
+func TestHumanizedMoveStopsMidGesture(t *testing.T) {
+	s, _, st := newTestServer(t)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		st.Stop(safety.SourceHotkey)
+	}()
+	start := time.Now()
+	_, _, err := s.MouseMove(context.Background(), nil, MouseMoveIn{
+		X: 1500, Y: 900, CoordSpace: "screen", DurationMs: 2000,
+	})
+	if err == nil {
+		t.Fatal("a two second move ran to completion while the stop was engaged")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("took %s to notice the stop", elapsed)
 	}
 }

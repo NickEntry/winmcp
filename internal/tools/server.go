@@ -234,20 +234,26 @@ func (s *Server) Register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "mouse_move",
 		Title: "移动鼠标",
-		Description: `把指针移到一点。
+		Description: `把指针移到一点。可选地走得像人：带弧线、缓入缓出、带一点抖动。
 
 参数：
 - x、y（必填）：坐标。
 - coord_space（可选）："model"（默认）= 上一张截图的像素坐标；"screen" = 物理屏幕像素。
 - monitor_index（可选）：按哪块屏的截图坐标系算；省略=最后一张截图那块。
+- jitter（可选）：路径上的横向抖动幅度，单位像素。**建议 2~3**——足以让轨迹不是一条直线，小到不影响命中。0 是平滑直连。
+- duration_ms（可选）：整段移动摊到这么多毫秒。**建议 250~450**——人不会瞬移，这个区间看起来像手在动。急停能在中途打断。
+- steps（可选）：路径点数；不给就按 60Hz 一帧一个点推。
 
-返回：screen_x、screen_y（实际落到的物理像素）、target（当前前台窗口，确认发给了谁）。
+返回：screen_x、screen_y、target、landing_error_px（**实测的落点误差**）、humanized。
+
+**落点保证**：轨迹再花哨，最后都会再发一次精确移动到目标点，然后读回光标实测误差。所以抖动不会让点击变不准——这正是它敢开抖动的前提。
 
 必读的坑：
 - 还没截过图就用 model 坐标会报错——先 screenshot，或者直接给 coord_space="screen"。
 - 服务端没有以管理员运行、而目标窗口是提权进程时，Windows 会静默丢弃注入的输入：工具报成功，指针却纹丝不动。先看 capabilities.input.elevation。
-- 指针不动还有另一种可能：全屏游戏接管了鼠标，系统光标被钉住。
-- 急停进行中被拒绝，返回 emergency_stopped。`,
+- 指针不动还有另一种可能：全屏游戏接管了鼠标，系统光标被钉住。那种场合该用 mouse_move_relative。
+- **锁定指针的 3D 游戏不要用这个工具**——它没有可移动的光标，转视角用 mouse_move_relative。
+- 急停进行中被拒绝；有 duration_ms 时每一步之间都会重查。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
 	}, s.MouseMove)
 
@@ -258,15 +264,17 @@ func (s *Server) Register(srv *mcp.Server) {
 
 参数：
 - x、y（可选，要么都给，要么都不给）：
-  - **给了**：移到那个点再点。桌面上用这个。坐标规则同 mouse_move。
+  - **给了**：移到那个点再点。桌面上用这个。
   - **都不给**：在指针当前位置点击，不移动。**锁定指针的 3D 游戏用这个**——它把光标藏起来了，没有坐标可点。
 - button（可选）："left"（默认）| "right" | "middle"。
 - clicks（可选）：1（默认）| 2 | 3。
 - hold_ms（可选）：按下后保持多少毫秒再松。**游戏漏点的时候用 30~80**——游戏按帧轮询输入，同一瞬间的 down+up 可能正好落在两帧之间，根本没被看见。
+- jitter（可选）：接近目标时的横向抖动，**建议 2~3**。只影响走过去的样子，点击本身仍然精确落在目标上。
+- duration_ms（可选）：走过去用多少毫秒，**建议 250~450**。
 - coord_space（可选）："model"（默认）| "screen"。
 - monitor_index（可选）。
 
-返回：screen_x、screen_y（实际使用的屏幕坐标）、button、clicks、target。
+返回：screen_x、screen_y、button、clicks、target。
 
 必读的坑：
 1. **锁定指针的游戏**（原神、绝大多数 3D 游戏）：不要传坐标。它读的是相对位移，绝对定位要么无效、要么把视角拖走。用不带 x/y 的原地点击，转视角用 mouse_move_relative。
@@ -279,22 +287,24 @@ func (s *Server) Register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "mouse_move_relative",
 		Title: "相对移动（转视角）",
-		Description: `按位移量移动指针，不是移到某个坐标。**3D 游戏转视角只能用这个**。
+		Description: `按位移移动指针。**3D 游戏转视角只能用这个**——它读的是「鼠标移了多少」，不是「光标在哪」。
 
-参数：
-- dx（必填）：水平位移，正数向右。锁定指针的游戏里，这就是视角向右转多少。
-- dy（必填）：垂直位移，正数向下。
-- steps（可选）：拆成几次事件发，默认 1。想平滑转就用 5~20；一次甩到位就用 1。
+参数（两种写法，二选一）：
+- dx、dy：水平/垂直位移，正数分别向右、向下。
+- 或者 direction + distance：direction 取 right / left / up / down / up-left / up-right / down-left / down-right 之一，distance 是像素数。**方向和 dx/dy 不能同时给**——哪个优先不该由工具来猜。
+- duration_ms（可选）：把整段位移摊到这么多毫秒里，而不是一瞬间完成。**这就是速度旋钮**：200~600 是平滑转视角，游戏会把它读成持续转动而不是一次跳变。急停能在中途打断。
+- steps（可选）：拆成几次事件。给了 duration_ms 时由它自己定节拍，这个参数被忽略。
+- pixels_per_degree（可选）：这台机器 + 这个游戏里「一度视角等于多少像素」。给了它就会额外回报转了多少度。**没有通用值**：鼠标 DPI、系统指针加速、游戏内灵敏度三者相乘，必须实测——转一次已知 90 度量出来。
 
-返回：dx、dy、steps。
+返回：dx、dy、steps、duration_ms、degrees（给了 pixels_per_degree 才有）。
 
-为什么必须存在：锁定指针的游戏把光标藏起来了，它只知道「鼠标往右移了 30 像素」，不知道光标在屏幕哪儿。所以绝对坐标对它没有意义，只有相对位移能驱动视角。
+为什么必须存在：锁定指针的游戏把光标藏起来了，绝对坐标对它没有意义，只有相对位移能驱动视角。
 
 必读的坑：
-- 位移受系统指针加速影响，同样的 dx 在不同机器上转的角度可能不同。先用小值试。
-- 幅度上限是 ±4000，超过会被拒绝——那已经是甩视角而不是微调了。
-- steps 拆得多会让转动更平滑，但事件更多；单帧内塞太多事件，有的游戏会只取最后一个。
-- 急停进行中被拒绝。`,
+- 位移受系统指针加速影响，同样的 dx 在不同机器上转的角度不同。不确定就先用小值试，再按 pixels_per_degree 换算。
+- 幅度上限 ±4000，超过会被拒绝——那已经是甩视角而不是微调了。
+- 不给 duration_ms 时，一次事件塞几百像素，有的游戏只取最后一帧的量，看起来就是「转了一点点」。这时候给 duration_ms。
+- 急停进行中被拒绝；有 duration_ms 时，每一步之间都会重查。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
 	}, s.MouseMoveRelative)
 

@@ -834,7 +834,7 @@ func callByName(t *testing.T, s *Server, name string) error {
 		_, _, err := s.KeysHeld(ctx, nil, KeysHeldIn{})
 		return err
 	case "mouse_move_relative":
-		_, _, err := s.MouseMoveRelative(ctx, nil, MouseMoveRelativeIn{DX: 10, DY: 5})
+		_, _, err := s.MouseMoveRelative(ctx, nil, MouseMoveRelativeIn{DX: iptr(10), DY: iptr(5)})
 		return err
 	case "mouse_down":
 		_, _, err := s.MouseDown(ctx, nil, MouseDownIn{})
@@ -978,3 +978,6 @@ func TestCapabilitiesReportsElevation(t *testing.T) {
 // fptr is a coordinate helper: mouse_click takes pointers so that "no coordinates" and
 // "(0,0)" are different requests.
 func fptr(v float64) *float64 { return &v }
+
+// iptr helpers for the optional delta fields.
+func iptr(v int) *int { return &v }

@@ -83,11 +83,39 @@ jobs:
             echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
+      # GOOS/GOARCH are set here, on the build step, and not only on the vet step above.
+      # Every release up to and including v1.4.0 shipped a Linux ELF binary named
+      # winmcp.exe: `go build` defaults to the host platform (ubuntu-latest), so the
+      # artefact was a linux/amd64 executable that Windows rejects with
+      # "this app can't run on your PC". `file` on the published zip shows ELF, not PE32+.
       - name: build
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
         run: |
           go build -trimpath \
             -ldflags "-s -w -X main.version=${{ steps.v.outputs.version }} -X main.buildStamp=$(date -u +%Y%m%d-%H%M%S)" \
             -o winmcp${{ matrix.suffix }}.exe .
+
+      # The build step above is only correct if this passes. Nothing else in this
+      # workflow looks at the artefact's format, which is how five releases of ELF
+      # binaries got published under a .exe name.
+      - name: the artefact is really a Windows binary
+        run: |
+          f="winmcp${{ matrix.suffix }}.exe"
+          file "$f"
+          if ! file "$f" | grep -q 'PE32+ executable'; then
+            echo "::error::$f is not a PE32+ executable — GOOS/GOARCH did not take effect"
+            exit 1
+          fi
+          case "${{ matrix.goarch }}" in
+            amd64) expect='x86-64' ;;
+            arm64) expect='Aarch64' ;;
+          esac
+          if ! file "$f" | grep -q "$expect"; then
+            echo "::error::$f is not built for ${{ matrix.goarch }} (expected $expect)"
+            exit 1
+          fi
 
       # The licenses travel WITH the binary, not only in the repository: the exe is a
       # static link, so the third-party code is inside the artefact being distributed.

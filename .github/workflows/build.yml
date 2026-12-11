@@ -108,11 +108,14 @@ jobs:
             echo "::error::$f is not a PE32+ executable — GOOS/GOARCH did not take effect"
             exit 1
           fi
+          # `file` spells this differently across versions and distros: util-linux on
+          # ubuntu-latest says "ARM64", others say "Aarch64". Accept both — the point is
+          # that the binary is not the other architecture.
           case "${{ matrix.goarch }}" in
             amd64) expect='x86-64' ;;
-            arm64) expect='Aarch64' ;;
+            arm64) expect='ARM64|Aarch64' ;;
           esac
-          if ! file "$f" | grep -q "$expect"; then
+          if ! file "$f" | grep -Eq "$expect"; then
             echo "::error::$f is not built for ${{ matrix.goarch }} (expected $expect)"
             exit 1
           fi

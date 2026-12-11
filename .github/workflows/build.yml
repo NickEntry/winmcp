@@ -57,10 +57,40 @@ jobs:
             exit 1
           fi
 
-  package:
+  # Creating the release happens once, before either architecture uploads to it.
+  # Two jobs calling `gh release create` for the same tag race each other; see the
+  # note on the upload step.
+  create-release:
     needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: create the release if it is missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+            exit 0
+          fi
+          gh release create "$tag" \
+            --title "winmcp ${GITHUB_REF#refs/tags/v}" \
+            --notes "Windows desktop control for MCP clients, with a human-only emergency stop.
+
+          Each zip contains \`winmcp.exe\` plus \`LICENSE\`, \`THIRD-PARTY-LICENSES.md\`, \`README.md\` and \`SECURITY.md\`.
+
+          Run it **as administrator** if the target windows are elevated — Windows silently discards input sent from a lower integrity level to a higher one."
+
+  package:
+    needs: [verify, create-release]
     runs-on: ubuntu-latest
     strategy:
+      # One architecture failing must not cancel the other: a release that is missing
+      # amd64 is no better than one that is missing arm64, and fail-fast made the first
+      # broken run look like "amd64 was cancelled" when the real failure was arm64.
+      fail-fast: false
       matrix:
         include:
           - goarch: amd64
@@ -142,17 +172,14 @@ jobs:
           path: ${{ env.STAGE }}.zip
           if-no-files-found: error
 
+      # Both matrix legs run this, and they run at the same time. `gh release view ||
+      # gh release create` is a check-then-act race: both legs can see "no release",
+      # both call create, and the loser dies on HTTP 422 "tag_name already exists" —
+      # which is what left v1.4.1 with only the amd64 asset. Creating the release is
+      # therefore its own job that both legs depend on, and upload is idempotent.
       - name: attach to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "${GITHUB_REF#refs/tags/}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF#refs/tags/}" \
-              --title "winmcp ${GITHUB_REF#refs/tags/v}" \
-              --notes "Windows desktop control for MCP clients, with a human-only emergency stop.
-
-          Each zip contains \`winmcp.exe\` plus \`LICENSE\`, \`THIRD-PARTY-LICENSES.md\`, \`README.md\` and \`SECURITY.md\`.
-
-          Run it **as administrator** if the target windows are elevated — Windows silently discards input sent from a lower integrity level to a higher one."
           gh release upload "${GITHUB_REF#refs/tags/}" "${{ env.STAGE }}.zip" --clobber

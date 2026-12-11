@@ -260,6 +260,9 @@ func (s *Server) ScriptAbort(_ context.Context, _ *mcp.CallToolRequest, in Scrip
 			fmt.Errorf("asked script %s to stop but it has not returned within 3s", j.ID)
 	}
 	released := s.ReleaseHeldKeys()
+	if buttons := s.ReleaseHeldButtons(); len(buttons) > 0 {
+		released = append(released, buttons...)
+	}
 	s.Logf("script %s aborted", j.ID)
 	return nil, ScriptAbortOut{ID: j.ID, Stopped: true, Released: released, State: "aborted"}, nil
 }
@@ -368,7 +371,8 @@ func platformButton(name string) platform.MouseButton {
 }
 
 func (a *scriptActions) ReleaseHeld() []string {
-	return a.srv.ReleaseHeldKeys()
+	out := a.srv.ReleaseHeldKeys()
+	return append(out, a.srv.ReleaseHeldButtons()...)
 }
 
 // newJobID returns a short, sortable id.

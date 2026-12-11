@@ -441,6 +441,60 @@ func (d *desktop) MoveTo(_ context.Context, x, y int) error {
 	return sendInputs([]winInput{moveEvent(x, y)})
 }
 
+// MoveRelative moves the pointer by a delta.
+//
+// No MOUSEEVENTF_ABSOLUTE and no VIRTUALDESK: this is a plain relative move, which is
+// what a hand does and what an application that captured the pointer is listening for.
+// The movement is split into `steps` events because a single jump of several hundred
+// pixels is often read as one enormous flick of the wrist — many games accumulate raw
+// deltas per frame, and one event per frame turns a smooth pan into a snap.
+func (d *desktop) MoveRelative(_ context.Context, dx, dy int, steps int) error {
+	if dx == 0 && dy == 0 {
+		return fmt.Errorf("dx and dy are both 0, which would move nothing")
+	}
+	if steps <= 0 {
+		steps = 1
+	}
+	if steps > 64 {
+		steps = 64
+	}
+	// The remainder is spread over the steps so the total lands exactly on dx,dy: integer
+	// division alone would quietly lose up to steps-1 pixels per axis.
+	events := make([]winInput, 0, steps)
+	sentX, sentY := 0, 0
+	for i := 1; i <= steps; i++ {
+		tx := dx * i / steps
+		ty := dy * i / steps
+		var in winInput
+		in.setMouse(winMouseInput{Dx: int32(tx - sentX), Dy: int32(ty - sentY), Flags: mouseMove})
+		events = append(events, in)
+		sentX, sentY = tx, ty
+	}
+	return sendInputs(events)
+}
+
+// MouseDown presses a button where the pointer already is.
+func (d *desktop) MouseDown(_ context.Context, button MouseButton) error {
+	down, _, err := buttonFlags(button)
+	if err != nil {
+		return err
+	}
+	var in winInput
+	in.setMouse(winMouseInput{Flags: down})
+	return sendInputs([]winInput{in})
+}
+
+// MouseUp releases a button where the pointer already is.
+func (d *desktop) MouseUp(_ context.Context, button MouseButton) error {
+	_, up, err := buttonFlags(button)
+	if err != nil {
+		return err
+	}
+	var in winInput
+	in.setMouse(winMouseInput{Flags: up})
+	return sendInputs([]winInput{in})
+}
+
 // buttonFlags returns the down and up flags for a button.
 func buttonFlags(b MouseButton) (down, up uint32, err error) {
 	switch b {

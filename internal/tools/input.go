@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -45,12 +46,17 @@ func (s *Server) MouseMove(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 
 // MouseClickIn are the parameters of mouse_click.
 type MouseClickIn struct {
-	X          float64 `json:"x" jsonschema:"x coordinate; by default on the last screenshot's image"`
-	Y          float64 `json:"y" jsonschema:"y coordinate; by default on the last screenshot's image"`
-	Button     string  `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
-	Clicks     *int    `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
-	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
-	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+	// X and Y are pointers so that leaving them out means "where the pointer already
+	// is" rather than "the top-left corner". In a game with the pointer captured, that
+	// difference is the whole tool: there is no cursor to aim at, and a coordinate click
+	// either does nothing or drags the view away.
+	X          *float64 `json:"x,omitempty" jsonschema:"x coordinate on the last screenshot's image; OMIT to click where the pointer already is, which is what a game with the pointer captured needs"`
+	Y          *float64 `json:"y,omitempty" jsonschema:"y coordinate on the last screenshot's image; OMIT together with x to click in place"`
+	Button     string   `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	Clicks     *int     `json:"clicks,omitempty" jsonschema:"1 (default), 2 for a double click, 3 for a triple click"`
+	HoldMs     int      `json:"hold_ms,omitempty" jsonschema:"hold the button down for this many milliseconds before releasing. Use 30-80 when a game misses the click: it polls input per frame and a down+up in the same instant can fall between two frames"`
+	CoordSpace string   `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor    *int     `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
 }
 
 // MouseClickOut reports what was clicked.
@@ -62,13 +68,19 @@ type MouseClickOut struct {
 	Target  string `json:"target"`
 }
 
-// MouseClick moves and clicks.
+// MouseClick clicks, optionally moving first.
+//
+// Two shapes, and which one is right depends on whether a cursor exists:
+//
+//   - With x and y: move there and click. What a desktop wants.
+//   - Without: click where the pointer already is. What a 3D game wants, because it has
+//     taken the pointer and there is no cursor position to speak of.
+//
+// hold_ms exists because games poll input once per frame. A down and an up that arrive
+// in the same instant can land between two polls, and the click is simply never seen;
+// holding for two or three frames makes it visible.
 func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in MouseClickIn) (*mcp.CallToolResult, MouseClickOut, error) {
 	if err := s.writeGuard("mouse_click"); err != nil {
-		return nil, MouseClickOut{}, err
-	}
-	sx, sy, _, err := s.resolve(in.X, in.Y, in.CoordSpace, in.Monitor)
-	if err != nil {
 		return nil, MouseClickOut{}, err
 	}
 	button := platform.MouseButton(in.Button)
@@ -80,12 +92,60 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 		count = *in.Clicks
 	}
 	target := s.describeTarget(ctx)
-	if err := s.Desktop.ClickAt(ctx, sx, sy, button, count); err != nil {
+
+	atCursor := in.X == nil || in.Y == nil
+	var sx, sy int
+	if atCursor {
+		if in.X != nil || in.Y != nil {
+			return nil, MouseClickOut{}, fmt.Errorf("x and y must be given together, or both left out to click where the pointer already is")
+		}
+		if c, err := s.Desktop.Cursor(ctx); err == nil {
+			sx, sy = c.X, c.Y
+		}
+	} else {
+		var err error
+		sx, sy, _, err = s.resolve(*in.X, *in.Y, in.CoordSpace, in.Monitor)
+		if err != nil {
+			return nil, MouseClickOut{}, err
+		}
+	}
+
+	if atCursor || in.HoldMs > 0 {
+		// Separate move, down, wait, up: the single batch is atomic and therefore cannot
+		// hold the button for the length of a frame.
+		if !atCursor {
+			if err := s.Desktop.MoveTo(ctx, sx, sy); err != nil {
+				return nil, MouseClickOut{}, err
+			}
+		}
+		hold := time.Duration(in.HoldMs) * time.Millisecond
+		for i := 0; i < count; i++ {
+			if err := s.Desktop.MouseDown(ctx, button); err != nil {
+				return nil, MouseClickOut{}, err
+			}
+			if hold > 0 {
+				select {
+				case <-time.After(hold):
+				case <-ctx.Done():
+					_ = s.Desktop.MouseUp(ctx, button)
+					return nil, MouseClickOut{}, ctx.Err()
+				}
+			}
+			if err := s.Desktop.MouseUp(ctx, button); err != nil {
+				return nil, MouseClickOut{}, err
+			}
+		}
+	} else if err := s.Desktop.ClickAt(ctx, sx, sy, button, count); err != nil {
 		return nil, MouseClickOut{}, err
 	}
-	s.Logf("mouse_click screen=(%d,%d) button=%s clicks=%d from=(%s) target=%q",
-		sx, sy, button, count, describeIn(in.CoordSpace), target)
-	return nil, MouseClickOut{ScreenX: sx, ScreenY: sy, Button: string(button), Clicks: count, Target: target}, nil
+	where := fmt.Sprintf("screen=(%d,%d)", sx, sy)
+	if atCursor {
+		where = fmt.Sprintf("in_place=(%d,%d)", sx, sy)
+	}
+	s.Logf("mouse_click %s button=%s clicks=%d hold_ms=%d target=%q",
+		where, button, count, in.HoldMs, target)
+	out := MouseClickOut{ScreenX: sx, ScreenY: sy, Button: string(button), Clicks: count, Target: target}
+	return nil, out, nil
 }
 
 // MouseDragIn are the parameters of mouse_drag.

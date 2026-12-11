@@ -238,6 +238,9 @@ func run() error {
 		if released := server.ReleaseHeldKeys(); len(released) > 0 {
 			logf("shutdown released held keys: %v", released)
 		}
+		if released := server.ReleaseHeldButtons(); len(released) > 0 {
+			logf("shutdown released held buttons: %v", released)
+		}
 	}()
 
 	logf("started version=%s config=%s %s", version, path, mgr.String())

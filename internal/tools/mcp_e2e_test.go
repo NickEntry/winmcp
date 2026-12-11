@@ -56,7 +56,8 @@ func TestMCPEndToEnd(t *testing.T) {
 	}
 	want := []string{
 		"screenshot", "list_monitors", "get_cursor",
-		"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+		"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll",
+		"mouse_down", "mouse_up",
 		"type_text", "press_key", "key_down", "key_up", "keys_held",
 		"alt_tab", "script_run", "script_status", "script_abort",
 		"emergency_status", "emergency_resume", "capabilities",

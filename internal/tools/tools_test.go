@@ -92,6 +92,18 @@ func (f *fakeDesktop) MoveTo(_ context.Context, x, y int) error {
 	return f.record(fmt.Sprintf("move(%d,%d)", x, y))
 }
 
+func (f *fakeDesktop) MoveRelative(_ context.Context, dx, dy, steps int) error {
+	return f.record(fmt.Sprintf("rel(%d,%d,%d)", dx, dy, steps))
+}
+
+func (f *fakeDesktop) MouseDown(_ context.Context, b platform.MouseButton) error {
+	return f.record("btnDown(" + string(b) + ")")
+}
+
+func (f *fakeDesktop) MouseUp(_ context.Context, b platform.MouseButton) error {
+	return f.record("btnUp(" + string(b) + ")")
+}
+
 func (f *fakeDesktop) ClickAt(_ context.Context, x, y int, b platform.MouseButton, n int) error {
 	return f.record(fmt.Sprintf("click(%d,%d,%s,%d)", x, y, b, n))
 }
@@ -251,7 +263,7 @@ func TestWriteToolsRefuseWhileStopped(t *testing.T) {
 			return err
 		}},
 		{"mouse_click", func() error {
-			_, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 10, Y: 10})
+			_, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(10)})
 			return err
 		}},
 		{"mouse_drag", func() error {
@@ -483,7 +495,7 @@ func TestClickUsesModelCoordinates(t *testing.T) {
 	}
 	// Model (640, 360) is the centre of a 1280x720 image of a 2560x1440 monitor,
 	// so it must be (1280, 720) on screen.
-	_, out, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 640, Y: 360})
+	_, out, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(640), Y: fptr(360)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,10 +510,10 @@ func TestClickUsesModelCoordinates(t *testing.T) {
 func TestClickScreenSpaceSkipsThePlan(t *testing.T) {
 	s, fd, _ := newTestServer(t)
 	// No screenshot: model coordinates must fail, screen coordinates must work.
-	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 10, Y: 10}); !errors.Is(err, platform.ErrNoPlan) {
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(10)}); !errors.Is(err, platform.ErrNoPlan) {
 		t.Fatalf("click without a screenshot = %v, want ErrNoPlan", err)
 	}
-	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 10, Y: 20, CoordSpace: "screen"}); err != nil {
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10), Y: fptr(20), CoordSpace: "screen"}); err != nil {
 		t.Fatalf("click in screen space: %v", err)
 	}
 	if got := fd.lastWrite(); got != "click(10,20,left,1)" {
@@ -572,7 +584,7 @@ func TestScrollPassesDelta(t *testing.T) {
 func TestClickButtonAndCount(t *testing.T) {
 	s, fd, _ := newTestServer(t)
 	two := 2
-	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 5, Y: 5, Button: "right", Clicks: &two, CoordSpace: "screen"}); err != nil {
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(5), Y: fptr(5), Button: "right", Clicks: &two, CoordSpace: "screen"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := fd.lastWrite(); got != "click(5,5,right,2)" {
@@ -712,7 +724,7 @@ func TestPressKeyPassesChord(t *testing.T) {
 func TestBackendErrorIsReported(t *testing.T) {
 	s, fd, _ := newTestServer(t)
 	fd.failWith = fmt.Errorf("%w: 0 of 3 events", platform.ErrInputBlocked)
-	_, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: 1, Y: 1, CoordSpace: "screen"})
+	_, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(1), Y: fptr(1), CoordSpace: "screen"})
 	if !errors.Is(err, platform.ErrInputBlocked) {
 		t.Errorf("error = %v, want ErrInputBlocked", err)
 	}
@@ -798,7 +810,7 @@ func callByName(t *testing.T, s *Server, name string) error {
 		_, _, err := s.MouseMove(ctx, nil, MouseMoveIn{X: 1, Y: 1, CoordSpace: "screen"})
 		return err
 	case "mouse_click":
-		_, _, err := s.MouseClick(ctx, nil, MouseClickIn{X: 1, Y: 1, CoordSpace: "screen"})
+		_, _, err := s.MouseClick(ctx, nil, MouseClickIn{X: fptr(1), Y: fptr(1), CoordSpace: "screen"})
 		return err
 	case "mouse_drag":
 		_, _, err := s.MouseDrag(ctx, nil, MouseDragIn{FromX: 1, FromY: 1, ToX: 2, ToY: 2, CoordSpace: "screen"})
@@ -820,6 +832,15 @@ func callByName(t *testing.T, s *Server, name string) error {
 		return err
 	case "keys_held":
 		_, _, err := s.KeysHeld(ctx, nil, KeysHeldIn{})
+		return err
+	case "mouse_move_relative":
+		_, _, err := s.MouseMoveRelative(ctx, nil, MouseMoveRelativeIn{DX: 10, DY: 5})
+		return err
+	case "mouse_down":
+		_, _, err := s.MouseDown(ctx, nil, MouseDownIn{})
+		return err
+	case "mouse_up":
+		_, _, err := s.MouseUp(ctx, nil, MouseUpIn{})
 		return err
 	case "alt_tab":
 		_, _, err := s.AltTab(ctx, nil, AltTabIn{Action: "open"})
@@ -953,3 +974,7 @@ func TestCapabilitiesReportsElevation(t *testing.T) {
 		t.Errorf("input method = %q", out.Input.Method)
 	}
 }
+
+// fptr is a coordinate helper: mouse_click takes pointers so that "no coordinates" and
+// "(0,0)" are different requests.
+func fptr(v float64) *float64 { return &v }

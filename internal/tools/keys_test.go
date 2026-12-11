@@ -370,3 +370,122 @@ func TestAltTabNoCommitAfterCommit(t *testing.T) {
 		t.Error("a second commit succeeded")
 	}
 }
+
+// In a game with the pointer captured there is no cursor to aim at, so a click without
+// coordinates must not move anything: an absolute move in that situation either does
+// nothing or drags the view somewhere the caller never asked for.
+func TestMouseClickInPlace(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	_, out, err := s.MouseClick(context.Background(), nil, MouseClickIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ScreenX != fd.cursor.X || out.ScreenY != fd.cursor.Y {
+		t.Errorf("reported (%d,%d), want the pointer's own position (%d,%d)",
+			out.ScreenX, out.ScreenY, fd.cursor.X, fd.cursor.Y)
+	}
+	fd.mu.Lock()
+	writes := append([]string(nil), fd.writes...)
+	fd.mu.Unlock()
+	for _, w := range writes {
+		if strings.HasPrefix(w, "move(") || strings.HasPrefix(w, "click(") {
+			t.Errorf("an in-place click moved the pointer: %q", w)
+		}
+	}
+	if strings.Join(writes, ",") != "btnDown(left),btnUp(left)" {
+		t.Errorf("backend saw %v, want a bare down and up", writes)
+	}
+}
+
+// Games poll input per frame; a down and an up in the same instant can fall between two
+// polls and never be seen. hold_ms is the knob that fixes it.
+func TestMouseClickHold(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	start := time.Now()
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{HoldMs: 60}); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Errorf("returned after %s; the hold was not honoured", elapsed)
+	}
+	fd.mu.Lock()
+	writes := append([]string(nil), fd.writes...)
+	fd.mu.Unlock()
+	if strings.Join(writes, ",") != "btnDown(left),btnUp(left)" {
+		t.Errorf("backend saw %v", writes)
+	}
+}
+
+// Half a coordinate pair is a mistake worth naming, not a request to guess.
+func TestMouseClickHalfCoordinates(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{X: fptr(10)}); err == nil {
+		t.Error("x without y was accepted")
+	}
+	if _, _, err := s.MouseClick(context.Background(), nil, MouseClickIn{Y: fptr(10)}); err == nil {
+		t.Error("y without x was accepted")
+	}
+}
+
+func TestMouseMoveRelative(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	_, out, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 120, DY: -40, Steps: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.DX != 120 || out.DY != -40 || out.Steps != 6 {
+		t.Errorf("out = %+v", out)
+	}
+	if got := fd.lastWrite(); got != "rel(120,-40,6)" {
+		t.Errorf("backend call = %q", got)
+	}
+}
+
+func TestMouseMoveRelativeRejectsNothing(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{}); err == nil {
+		t.Error("dx=0 dy=0 was accepted")
+	}
+	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 99999}); err == nil {
+		t.Error("an enormous delta was accepted")
+	}
+}
+
+func TestMouseMoveRelativeRefusedWhileStopped(t *testing.T) {
+	s, fd, st := newTestServer(t)
+	st.Stop(safety.SourceHotkey)
+	if _, _, err := s.MouseMoveRelative(context.Background(), nil, MouseMoveRelativeIn{DX: 10}); !errors.Is(err, safety.ErrStopped) {
+		t.Errorf("got %v, want ErrStopped", err)
+	}
+	if fd.writeCount() != 0 {
+		t.Error("input reached the backend while stopped")
+	}
+}
+
+// A held button keeps attacking in a game, so the stop has to let it go.
+func TestStopReleasesHeldButtons(t *testing.T) {
+	s, fd, st := newTestServer(t)
+	s.WireStopReleasesKeys()
+	if _, _, err := s.MouseDown(context.Background(), nil, MouseDownIn{Button: "left"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.buttonsHeldNames(); len(got) != 1 {
+		t.Fatalf("held = %v", got)
+	}
+	st.Stop(safety.SourceHotkey)
+	if got := s.buttonsHeldNames(); len(got) != 0 {
+		t.Errorf("buttons still held after the stop: %v", got)
+	}
+	if got := fd.lastWrite(); got != "btnUp(left)" {
+		t.Errorf("last backend call = %q, want the release", got)
+	}
+}
+
+func TestMouseUpAllowedWhileStopped(t *testing.T) {
+	s, _, st := newTestServer(t)
+	s.MouseDown(context.Background(), nil, MouseDownIn{})
+	st.Stop(safety.SourceHotkey)
+	if _, _, err := s.MouseUp(context.Background(), nil, MouseUpIn{}); err != nil {
+		t.Errorf("mouse_up while stopped = %v", err)
+	}
+}

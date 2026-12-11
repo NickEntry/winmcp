@@ -31,3 +31,7 @@ func (unsupported) KeyDown(context.Context, string) error         { return ErrUn
 func (unsupported) KeyUp(context.Context, string) error           { return ErrUnsupported }
 func (unsupported) Foreground(context.Context) (string, error)    { return "", ErrUnsupported }
 func (unsupported) Close() error                                  { return nil }
+
+func (unsupported) MoveRelative(context.Context, int, int, int) error { return ErrUnsupported }
+func (unsupported) MouseDown(context.Context, MouseButton) error      { return ErrUnsupported }
+func (unsupported) MouseUp(context.Context, MouseButton) error        { return ErrUnsupported }

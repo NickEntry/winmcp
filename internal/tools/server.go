@@ -74,6 +74,9 @@ type Server struct {
 	// held tracks keys currently down; heldOnce keeps it constructible on demand.
 	held     *keyboard.Registry
 	heldOnce sync.Once
+	// buttons tracks mouse buttons down, for the same reason and with the same stop hook.
+	buttons *heldButtons
+	btnOnce sync.Once
 
 	// script / lastScript are the running job and the most recent finished one. Only one
 	// script may run at a time: two scripts driving one pointer is a race, not
@@ -251,24 +254,83 @@ func (s *Server) Register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "mouse_click",
 		Title: "点击鼠标",
-		Description: `移到一点并点击。
+		Description: `点击。**两种用法，取决于有没有光标**。
 
 参数：
-- x、y（必填）：坐标，规则同 mouse_move。
+- x、y（可选，要么都给，要么都不给）：
+  - **给了**：移到那个点再点。桌面上用这个。坐标规则同 mouse_move。
+  - **都不给**：在指针当前位置点击，不移动。**锁定指针的 3D 游戏用这个**——它把光标藏起来了，没有坐标可点。
 - button（可选）："left"（默认）| "right" | "middle"。
-- clicks（可选）：1（默认）| 2 双击 | 3 三击。
+- clicks（可选）：1（默认）| 2 | 3。
+- hold_ms（可选）：按下后保持多少毫秒再松。**游戏漏点的时候用 30~80**——游戏按帧轮询输入，同一瞬间的 down+up 可能正好落在两帧之间，根本没被看见。
 - coord_space（可选）："model"（默认）| "screen"。
-- monitor_index（可选）：同 mouse_move。
+- monitor_index（可选）。
 
-返回：screen_x、screen_y、button、clicks、target。
+返回：screen_x、screen_y（实际使用的屏幕坐标）、button、clicks、target。
 
-必读的坑（按出现频率排）：
-1. 坐标估错。图被客户端缩放过，你按看到的尺寸估的坐标会整体偏移。用 screenshot(grid=true) 拿真数字。
-2. 服务端未提权而目标是提权窗口 → 输入被静默丢弃，工具报成功但什么也没发生。看 capabilities.input.elevation。
-3. 全屏独占游戏可能完全不接受注入的绝对指针点击，只认真实硬件。
+必读的坑：
+1. **锁定指针的游戏**（原神、绝大多数 3D 游戏）：不要传坐标。它读的是相对位移，绝对定位要么无效、要么把视角拖走。用不带 x/y 的原地点击，转视角用 mouse_move_relative。
+2. 坐标估错。图被客户端缩放过，凭眼睛估的坐标会整体偏移。要真数字用 screenshot(grid=true)。
+3. 服务端未提权而目标是提权窗口 → 输入被静默丢弃，工具报成功但什么也没发生。看 capabilities.input.elevation。
 4. 急停进行中被拒绝。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 	}, s.MouseClick)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_move_relative",
+		Title: "相对移动（转视角）",
+		Description: `按位移量移动指针，不是移到某个坐标。**3D 游戏转视角只能用这个**。
+
+参数：
+- dx（必填）：水平位移，正数向右。锁定指针的游戏里，这就是视角向右转多少。
+- dy（必填）：垂直位移，正数向下。
+- steps（可选）：拆成几次事件发，默认 1。想平滑转就用 5~20；一次甩到位就用 1。
+
+返回：dx、dy、steps。
+
+为什么必须存在：锁定指针的游戏把光标藏起来了，它只知道「鼠标往右移了 30 像素」，不知道光标在屏幕哪儿。所以绝对坐标对它没有意义，只有相对位移能驱动视角。
+
+必读的坑：
+- 位移受系统指针加速影响，同样的 dx 在不同机器上转的角度可能不同。先用小值试。
+- 幅度上限是 ±4000，超过会被拒绝——那已经是甩视角而不是微调了。
+- steps 拆得多会让转动更平滑，但事件更多；单帧内塞太多事件，有的游戏会只取最后一个。
+- 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.MouseMoveRelative)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_down",
+		Title: "按住鼠标键",
+		Description: `按住一个鼠标键不放，不移动指针。
+
+参数：
+- button（可选）："left"（默认）| "right" | "middle"。
+
+返回：button、already_down、held_now。
+
+用途：需要持续按住的场合——弓箭蓄力、持续攻击、拖选、按住右键看周围。
+
+必读的坑：
+- 按住的按钮是服务端的状态。**急停触发时会自动全部松开**，不会出现「按了急停但左键还按着、角色一直在攻击」。
+- 进程退出也会松开；被强杀则可能留在按下状态，用 mouse_up 收尾。
+- 急停进行中被拒绝。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.MouseDown)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "mouse_up",
+		Title: "松开鼠标键",
+		Description: `松开一个鼠标键。
+
+参数：
+- button（可选）：要松开的键，默认 left。
+
+返回：button、was_down、held_now。
+
+说明：**急停期间也允许调用**。松手是安全方向，拦住它等于让按钮卡在按下状态。
+如果 was_down=false，说明服务端没记录它按着（可能进程重启过），但仍然会发送松开事件——宁可多松一次。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
+	}, s.MouseUp)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "mouse_drag",
@@ -959,7 +1021,8 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		HooksInstalled: []string{},
 		Tools: []string{
 			"screenshot", "list_monitors", "get_cursor",
-			"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+			"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll",
+			"mouse_down", "mouse_up",
 			"type_text", "press_key", "key_down", "key_up", "keys_held",
 			"alt_tab", "script_run", "script_status", "script_abort",
 			"emergency_status", "emergency_resume", "capabilities",
@@ -974,8 +1037,8 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		},
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
-			RefusedTools: []string{"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities"},
+			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

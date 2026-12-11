@@ -139,6 +139,16 @@ type Desktop interface {
 	Cursor(ctx context.Context) (Cursor, error)
 	// MoveTo moves the pointer to a virtual-screen pixel.
 	MoveTo(ctx context.Context, x, y int) error
+	// MoveRelative moves the pointer by a delta, the way a hand moves a mouse.
+	//
+	// This is the only motion that means anything to an application which has taken the
+	// pointer: a fullscreen game reads relative movement as "turn the camera", and has no
+	// idea where the OS cursor is because it asked the system to stop telling it.
+	MoveRelative(ctx context.Context, dx, dy int, steps int) error
+	// MouseDown presses a button without moving the pointer.
+	MouseDown(ctx context.Context, button MouseButton) error
+	// MouseUp releases a button without moving the pointer.
+	MouseUp(ctx context.Context, button MouseButton) error
 	// ClickAt moves and clicks. count of 0 means 1.
 	ClickAt(ctx context.Context, x, y int, button MouseButton, count int) error
 	// DragFromTo presses at one point, moves in steps, and releases.

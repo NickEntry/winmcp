@@ -224,6 +224,11 @@ func (s *Server) WireStopReleasesKeys() {
 		if released := s.ReleaseHeldKeys(); len(released) > 0 {
 			s.Logf("emergency stop (%s) released held keys: %v", source, released)
 		}
+		// A held mouse button is the same hazard: in a game it keeps attacking or keeps
+		// turning the camera, which is the opposite of what a stop is for.
+		if released := s.ReleaseHeldButtons(); len(released) > 0 {
+			s.Logf("emergency stop (%s) released held buttons: %v", source, released)
+		}
 	})
 }
 

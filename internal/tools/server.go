@@ -394,31 +394,32 @@ func (s *Server) Register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "alt_tab",
 		Title: "Alt+Tab 切换窗口",
-		Description: `像人一样用 Alt+Tab 切窗口：按住 Alt、按 Tab 唤出切换器、停下来看、再决定按几次、最后松 Alt。
+		Description: `像人一样用 Alt+Tab 切窗口：按住 Alt、按 Tab 唤出切换器、停下来看、给出数字、松 Alt 完成。
 
 参数：
 - action（必填）：
-  - "open"：按住 Alt 并按一次 Tab，切换器出现。**Alt 不放**。
-  - "next"：在 Alt 仍按住时再按 Tab，往后走几格。
-  - "commit"：松开 Alt，真正切过去。
-  - "cancel"：按 Esc 取消，再松开 Alt。
-- times（可选，只对 open/next 有效）：本次按几次 Tab，默认 1。
+  - "open"：按住 Alt 并按 Tab 唤起切换器。**Alt 不放**。
+  - "next"：Alt 仍按住时继续按 Tab。
+  - "commit"：只松 Alt，完成切换（选择已经对的时候用）。
+  - "cancel"：Esc 取消，再松 Alt。
+- times（可选）：本次按几次 Tab，默认 1。
+- reverse（可选）：反向走，即 Alt+Shift+Tab。按过头一格时用它退回，不用绕一整圈。
+- commit（可选，只配合 action="next"）：本call 结束时顺手松掉 Alt，一次完成。
 
-返回：action、tabs_total（累计按了几次）、alt_held（Alt 是否还按着）、front_window（当前前台窗口）、next_step（建议下一步做什么）。
+返回：action、tabs_total（累计按了几次）、alt_held（Alt 是否还按着）、front_window、next_step。
 
-为什么拆成多次调用：切换器只在 Alt 按住时显示。一次调用里做完整套，等于盲选上一个窗口，模型没有任何机会瞄准。
+**两种用法，选短的**：
+- 两步（日常）：alt_tab(action="open") → screenshot → alt_tab(action="next", times=N, commit=true)
+- 三步（想再确认一次）：open → next(times=N) → commit
 
-典型用法：
-1. alt_tab(action="open")
-2. screenshot 看高亮的是哪个窗口
-3. 不是想要的 → alt_tab(action="next", times=2)
-4. 再截图确认 → alt_tab(action="commit")
+为什么必须分成两次调用：切换器只在 Alt 按住时可见。一次调用里做完整套，等于盲选上一个窗口，模型没有机会瞄准。
 
 必读的坑：
-- **Win+Tab 在这个环境里用的人少，优先用这个工具**，行为更贴近大多数人的习惯。
-- Alt 按住期间所有按键都会变成组合键，别在外面滥用。急停会自动松开 Alt，不会把它卡在按下状态。
+- **Win+Tab 在这个环境里用的人少，优先用这个工具**。
+- Alt 按住期间所有按键都会变成组合键，别在外面滥用。急停会自动松开 Alt。
 - commit / cancel 在急停期间也允许调用——松手是安全方向。
-- 没 open 就 next/commit 会报错，因为 Alt 没按着，Tab 只会移动窗口内的焦点。`,
+- 没 open 就 next/commit 会报错：Alt 没按着，Tab 只会移动窗口内的焦点。
+- open 之后**一定要截图**再决定 times。窗口顺序按最近使用排，猜不出来。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 	}, s.AltTab)
 
@@ -959,7 +960,6 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Tools: []string{
 			"screenshot", "list_monitors", "get_cursor",
 			"mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
-			"type_text", "press_key",
 			"type_text", "press_key", "key_down", "key_up", "keys_held",
 			"alt_tab", "script_run", "script_status", "script_abort",
 			"emergency_status", "emergency_resume", "capabilities",

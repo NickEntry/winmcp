@@ -185,11 +185,12 @@ http://192.168.1.10:8791/mcp?token=你的令牌
 `alt_tab` 按人的方式操作切换器：**按住 Alt 不放 → 按一次 Tab 唤出 → 停下来截图 → 决定再按几次 → 松 Alt 才真正切过去**。拆成多次调用是必须的，切换器只在 Alt 按住时可见，一次做完等于盲选。
 
 ```
-alt_tab(action="open")           # Alt+Tab，切换器出现
-screenshot                        # 看高亮的是哪个
-alt_tab(action="next", times=2)   # 再走两格
-alt_tab(action="commit")          # 松 Alt，切过去
+alt_tab(action="open")                              # Alt+Tab，切换器出现
+screenshot                                           # 看高亮的是哪个、数出要按几次
+alt_tab(action="next", times=2, commit=true)         # 走两格并松 Alt，一次到位
 ```
+
+想再确认一次的话，`next` 不带 `commit`，看过之后再 `commit`。按过头了用 `reverse=true`（Alt+Shift+Tab）退回来，不用绕一整圈。
 
 急停会自动松开 Alt——Alt 卡在按下状态时，之后每一次按键都会变成快捷键。
 

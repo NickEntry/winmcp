@@ -285,3 +285,88 @@ func TestAltTabTimesBounds(t *testing.T) {
 		t.Error("times was accepted for commit")
 	}
 }
+
+// The two-call form: step and release in one request. Three calls is what a careful test
+// looks like; real use is "open, look, go there".
+func TestAltTabTwoCallForm(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.AltTabActive() {
+		t.Fatal("open did not hold Alt")
+	}
+
+	_, out, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "next", Times: 2, Commit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.AltHeld {
+		t.Error("next with commit=true left Alt held")
+	}
+	if s.AltTabActive() {
+		t.Error("the preset still thinks the switcher is open")
+	}
+	if s.HeldKeys().Count() != 0 {
+		t.Errorf("still held: %v", s.HeldKeys().Names())
+	}
+	// Two steps then the release: open's tab, two more tabs, then Alt up.
+	fd.mu.Lock()
+	got := append([]string(nil), fd.writes...)
+	fd.mu.Unlock()
+	tabs := 0
+	for _, w := range got {
+		if w == "key(Tab)" {
+			tabs++
+		}
+	}
+	if tabs != 3 {
+		t.Errorf("%d Tab presses, want 3 (one from open, two from next)", tabs)
+	}
+	if got[len(got)-1] != "up(Alt)" {
+		t.Errorf("last backend call = %q, want the Alt release", got[len(got)-1])
+	}
+}
+
+// Coming back one entry must not mean cycling the whole list.
+func TestAltTabReverse(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	s.AltTab(context.Background(), nil, AltTabIn{Action: "open"})
+	// Backwards is Alt+Shift+Tab: Shift wraps the Tab press while Alt is already down.
+	if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "next", Times: 1, Reverse: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fd.lastWrite(); got != "key(Shift+Tab)" {
+		t.Errorf("backend call = %q, want a reverse step", got)
+	}
+}
+
+func TestAltTabReverseOnOpen(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "open", Reverse: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fd.lastWrite(); got != "key(Shift+Tab)" {
+		t.Errorf("backend call = %q", got)
+	}
+}
+
+func TestAltTabCommitFlagOnlyOnNext(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	for _, action := range []string{"open", "commit", "cancel"} {
+		if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: action, Commit: true}); err == nil {
+			t.Errorf("commit=true was accepted for action=%s", action)
+		}
+	}
+}
+
+// After the two-call form, the preset is closed, so a stray commit reports "not open"
+// rather than releasing an Alt that is not down.
+func TestAltTabNoCommitAfterCommit(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	s.AltTab(context.Background(), nil, AltTabIn{Action: "open"})
+	s.AltTab(context.Background(), nil, AltTabIn{Action: "next", Times: 1, Commit: true})
+	if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "commit"}); err == nil {
+		t.Error("a second commit succeeded")
+	}
+}

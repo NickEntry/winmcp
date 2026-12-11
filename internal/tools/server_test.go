@@ -131,3 +131,29 @@ func TestScreenshotWarningReachesTextBlock(t *testing.T) {
 		t.Errorf("the warning did not reach the visible text: %q", text)
 	}
 }
+
+// The declaration lists every tool once. A duplicate is not cosmetic: a model reading
+// the list to decide what exists sees a set, and a set with repeats is a sign the list
+// was assembled by hand-editing rather than derived.
+func TestToolListHasNoDuplicates(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	_, out, err := s.Capabilities(context.Background(), nil, CapabilitiesIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, name := range out.Tools {
+		if seen[name] {
+			t.Errorf("%q is listed twice", name)
+		}
+		seen[name] = true
+	}
+	// And the read-only / refused / allowed lists must all be subsets of it.
+	for _, group := range [][]string{out.ReadOnlyTools, out.Emergency.RefusedTools, out.Emergency.AllowedTools} {
+		for _, name := range group {
+			if !seen[name] {
+				t.Errorf("%q appears in a permission list but not in tools", name)
+			}
+		}
+	}
+}

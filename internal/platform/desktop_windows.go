@@ -328,12 +328,11 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 	// PadX/PadY carry the margin into the plan, so a coordinate read off the framed
 	// picture still maps to the right screen pixel.
 	var framedPadX, framedPadY int
+	pictureW, pictureH := out.Bounds().Dx(), out.Bounds().Dy()
 	if withFrame {
-		// The picture's own size before framing, for converting the cursor into picture
-		// pixels. The plan is not available yet at this point, so the arithmetic is done
-		// here — and it is the same arithmetic, which is why the factor is taken from the
-		// sizes rather than guessed.
-		pw, ph := out.Bounds().Dx(), out.Bounds().Dy()
+		// The plan is not available yet at this point, so the cursor is converted with
+		// the same arithmetic the plan will use: the PICTURE's size, never the canvas's.
+		pw, ph := pictureW, pictureH
 		spec := FrameSpec{}
 		if cur, cerr := d.Cursor(ctx); cerr == nil {
 			fx := float64(pw) / float64(disp.PixelWidth)
@@ -349,17 +348,20 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		framedPadX, framedPadY = framed.PadX, framed.PadY
 	}
 
-	// The plan is built from the image the model is actually about to receive, not
-	// from the size that was requested, so the mapping and the picture can never
-	// disagree.
-	plan, err := coord.PlanFromSizes(index, disp.DeviceName,
+	// The plan is built from the PICTURE's size, not the framed image's.
+	//
+	// FX and FY are model pixels per physical pixel, and they are derived from how much
+	// the screen was shrunk. The margin is not part of that shrink, so including it
+	// changes the factor and moves every reported coordinate. The first two attempts at
+	// this bug both came from building the plan after the frame went on: the plan then
+	// describes the canvas rather than the picture inside it.
+	//
+	// pictureW/H are captured before framing for exactly this reason.
+	plan, err := PlanForShot(index, disp.DeviceName,
 		coord.Rect{X: disp.Bounds.X, Y: disp.Bounds.Y, W: disp.Bounds.W, H: disp.Bounds.H},
-		disp.PixelWidth, disp.PixelHeight, out.Bounds().Dx(), out.Bounds().Dy())
+		disp.PixelWidth, disp.PixelHeight, pictureW, pictureH, framedPadX, framedPadY)
 	if err != nil {
 		return nil, err
-	}
-	if framedPadX > 0 || framedPadY > 0 {
-		plan = plan.WithPad(framedPadX, framedPadY)
 	}
 
 	// The cursor mark goes last, on top of the grid, and it does not influence which

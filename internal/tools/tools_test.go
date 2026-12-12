@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -17,6 +18,7 @@ import (
 	"winmcp/internal/platform"
 	"winmcp/internal/safety"
 	"winmcp/internal/script"
+	"winmcp/internal/watch"
 )
 
 // fakeDesktop records what the tool layer asked the OS to do, so a test can
@@ -37,6 +39,14 @@ type fakeDesktop struct {
 	captureErr error
 	// captureArgs records the arguments of every Capture call.
 	captureArgs []captureArg
+	// onKeyDown runs inside KeyDown, before the call is recorded. Tests use it to
+	// hold the backend at a known point in a script.
+	onKeyDown func(ctx context.Context, chord string)
+
+	// inputTick and cursorPos are what SampleInput reports. Defaults describe a
+	// machine nobody is touching.
+	inputTick watch.Tick
+	cursorPos [2]int32
 }
 
 // captureArg is what a Capture call was asked for.
@@ -137,7 +147,17 @@ func (f *fakeDesktop) PressKey(_ context.Context, chord string) error {
 	return f.record("key(" + chord + ")")
 }
 
-func (f *fakeDesktop) KeyDown(_ context.Context, chord string) error {
+func (f *fakeDesktop) KeyDown(ctx context.Context, chord string) error {
+	// onKeyDown, when set, runs inside the call. A test uses it to hold the backend
+	// mid-script, so it can engage the stop while a key is genuinely down rather than
+	// after everything has already finished.
+	//
+	// It receives the context so a test can model an interruptible step, which is what
+	// a real wait is: the stop cancels the script and the step returns promptly. A
+	// blocker that ignored the context would make every settle look like it timed out.
+	if f.onKeyDown != nil {
+		f.onKeyDown(ctx, chord)
+	}
 	return f.record("down(" + chord + ")")
 }
 
@@ -147,6 +167,22 @@ func (f *fakeDesktop) KeyUp(_ context.Context, chord string) error {
 
 func (f *fakeDesktop) Foreground(context.Context) (string, error) {
 	return "notepad.exe — \"Untitled\"", nil
+}
+
+// SampleInput feeds the input detector from the test.
+//
+// The defaults describe a quiet machine: the last input tick stays put and the cursor
+// does not move, so a sample never invents activity. A test that wants activity sets
+// inputTick or cursorPos explicitly.
+func (f *fakeDesktop) SampleInput(label string) watch.Sample {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return watch.Sample{
+		At:     time.Now(),
+		Input:  f.inputTick,
+		Cursor: f.cursorPos,
+		Label:  label,
+	}
 }
 
 func (f *fakeDesktop) Close() error { return nil }
@@ -164,6 +200,14 @@ func (f *fakeDesktop) lastWrite() string {
 		return ""
 	}
 	return f.writes[len(f.writes)-1]
+}
+
+// allWrites returns every recorded write as one string, so a test can ask whether a
+// particular event was ever seen rather than only what happened last.
+func (f *fakeDesktop) allWrites() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.writes, " ")
 }
 
 // testShot builds a 1280x720 image of a 2560x1440 monitor at (0,0), which is the

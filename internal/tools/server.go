@@ -24,6 +24,7 @@ import (
 	"winmcp/internal/keyspec"
 	"winmcp/internal/platform"
 	"winmcp/internal/safety"
+	"winmcp/internal/watch"
 )
 
 // Defaults for the screenshot tool. 1280 is where vision models are accurate:
@@ -97,6 +98,13 @@ type Server struct {
 	plans map[int]coord.Plan
 	last  coord.Plan
 	have  bool
+
+	// Watch detects input this program did not send, so a model can tell "the tool
+	// is broken" from "somebody moved the mouse". It is bracketed around each tool
+	// call; there is no timer and no hook. See internal/watch.
+	Watch *watch.Watcher
+	// LastReport is the most recent drain, for the unexpected_inputs tool.
+	LastReport watch.Report
 }
 
 // New builds a server.
@@ -106,6 +114,7 @@ func New(d platform.Desktop, st *safety.State) *Server {
 		State:   st,
 		Logf:    func(string, ...any) {},
 		plans:   map[int]coord.Plan{},
+		Watch:   watch.New(),
 	}
 }
 
@@ -306,6 +315,8 @@ func (s *Server) Register(srv *mcp.Server) {
 - 位移受系统指针加速影响，同样的 dx 在不同机器上转的角度不同。不确定就先用小值试，再按 pixels_per_degree 换算。
 - 幅度上限 ±4000，超过会被拒绝——那已经是甩视角而不是微调了。
 - 不给 duration_ms 时，一次事件塞几百像素，有的游戏只取最后一帧的量，看起来就是「转了一点点」。这时候给 duration_ms。
+- **转过去必须能转回来**：+N 之后紧接 −N，画面应当回到原处。回不去就别再加大幅度——先按小值确认方向对，再逐步加。
+- 游戏**还没捕获指针**时（登录界面、菜单、还没点进世界），相对位移只会移动系统光标，视角不动。用 get_cursor 看指针是不是被钉在屏幕中心来判断捕获没捕获。
 - 急停进行中被拒绝；有 duration_ms 时，每一步之间都会重查。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
 	}, s.MouseMoveRelative)
@@ -358,7 +369,13 @@ func (s *Server) Register(srv *mcp.Server) {
 返回：from_screen_x/y、to_screen_x/y、button、target。
 
 说明：中间是分步移动的，不能省。一步跳到终点在很多程序里会被当成「点一下 + 一个游离的松开」，不是拖拽。
-坑：同 mouse_click 的前三条。`,
+
+必读的坑：
+- **锁定指针的 3D 游戏里，这个工具什么都不做，而且不报错。** 它先用绝对坐标定位到起点，而捕获了指针的程序忽略绝对定位；按下和抬起照发，于是整个拖拽退化成「在指针当前位置点一下」。画面不动、指针不动，返回的 from/to 却看着完全正常。这种场合改用 key_down/key_up 配 mouse_move_relative，或者干脆换个做法。
+- 验证它到底有没有动，看 get_cursor：拖完指针应当停在 to 附近。停在原地就是被忽略了。
+- 起点落在文字上会选中一片文字，而不是拖拽。拖滚动条、拖窗口标题栏这类目标要先用 screenshot(grid=true) 确认坐标。
+- 服务端未提权而目标是提权窗口 → 静默丢弃，同 mouse_click。
+- 急停进行中被拒绝。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 	}, s.MouseDrag)
 
@@ -493,7 +510,11 @@ func (s *Server) Register(srv *mcp.Server) {
 - Alt 按住期间所有按键都会变成组合键，别在外面滥用。急停会自动松开 Alt。
 - commit / cancel 在急停期间也允许调用——松手是安全方向。
 - 没 open 就 next/commit 会报错：Alt 没按着，Tab 只会移动窗口内的焦点。
-- open 之后**一定要截图**再决定 times。窗口顺序按最近使用排，猜不出来。`,
+- open 之后**一定要截图**再决定 times。窗口顺序按最近使用排，猜不出来。
+- **不要把 open 当成「重新开始」**。Alt 已经按着的时候再调 open，会被当成 next（这是有意的：人按住 Alt 再按 Tab 就是往前走一格），返回的 action 会写成 "next"、tabs_total 可能是 0。看到这个组合就说明切换器已经开着，不是工具坏了。
+- **每一次 open 都要收尾**：commit 或 cancel，二选一。中间用 key_up 松掉 Alt 也算收尾——那种情况下工具会自己清掉状态，并在返回里给 alt_tab_cleared=true。没有收尾就丢下不管，后面会误判。
+- **切换器不出现，先看是不是前台窗口本身不画它**：全屏独占游戏里 Alt+Tab 的缩略图可能不显示，但 commit 依然会切换过去。用截图确认，别只看有没有缩略图。
+- **人在用这台电脑**：切换器里出现的窗口顺序，可能因为你刚点过别的东西而变了。open 之后那张截图才是唯一的依据。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 	}, s.AltTab)
 
@@ -534,7 +555,13 @@ func (s *Server) Register(srv *mcp.Server) {
 返回：{id, name, state, step, total, current_op, elapsed_ms, log[], error?}。
 state 取值：running | done | failed | aborted。
 
-说明：日志只保留最近 50 条，type 步骤只记字符数不记内容。只读，急停期间也能用。`,
+说明：日志只保留最近 50 条，type 步骤只记字符数不记内容。只读，急停期间也能用。
+
+必读的坑：
+- **elapsed_ms 是「这个脚本跑了多久」，不是「从它开始到现在过了多久」。** 已经结束的脚本，这个数不再变。如果两次查询拿到不同的值，说明它还在跑。
+- **急停会把正在跑的脚本一起取消**，不需要你另外调 script_abort。取消后 state 会变成 aborted，被它按住的键也已经释放。
+- **程序退出时同理**：正在跑的脚本会被取消，按住的键和鼠标键都会被释放。所以「进程没了但键还按着」不该发生；真遇到了，那是 bug，不是设计。
+- 查一个刚被取消的脚本，可能短暂看到 state=running——取消是异步的，等一两轮再查。`,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.ScriptStatus)
 
@@ -599,12 +626,105 @@ state 取值：running | done | failed | aborted。
 
 两个静默失败都写在这里：
 1. elevated=false 时，点击和按键对提权窗口无效，而且不会报错。
-2. 全屏游戏下 DXGI 返回空帧，要靠 gdi 回退。`,
+2. 全屏游戏下 DXGI 返回空帧，要靠 gdi 回退。
+
+**动手之前先读这一条：这台电脑有人在用。**
+这不是一台专供你操作的机器。坐在它前面的人随时可能动鼠标、动键盘、切窗口、开程序、锁屏。所以：
+
+- **画面和你预期不符，第一反应不要是「工具坏了」。** 先想「是不是有人刚动过」。截图与上一张不同、前台窗口换了、指针位置不对、点下去没反应——都可能是人在操作，不是 bug。
+- **任何一次操作之后，唯一可信的是紧接着的那张截图。** 不要拿几分钟前的截图当依据去点击：那段时间里人可能已经把窗口关了、滚动了、切走了。坐标是按上一张截图算的，而上一张可能已经过期。
+- **target 字段说的是「执行那一瞬间的前台窗口」，不是「你以为在操作的那个窗口」。** 如果它报的是 explorer.exe 或 msedge.exe 而你以为是游戏，说明前台已经变了——这时候点下去就落在别的窗口上，而工具不会拦你。
+- **看见一个不认识的窗口在前台，不要继续操作**，先截图看清楚，或者问一句。
+- **长操作之前先确认前台对不对**：script_run、mouse_drag、type_text 这类一次做很多事的，开始前先截图确认。做错方向的代价比多截一张图大。
+- 人可能在你操作中途接手。「keys_held」 和 「get_cursor」 是低成本的自检：前者看有没有键卡住，后者看指针是不是你放的那里。
+
+**另一类同源的误判：状态是工具自己的，不一定是机器的。**
+「alt_tab」 认为自己在按着 Alt、某个键在 registry 里登记着、脚本还在跑——这些是工具的记忆。人手动松开、程序被重启、窗口被切走，都可能让记忆和现实对不上。对不上时的判据永远是：「keys_held」、「get_cursor」、「emergency_status」、一张新截图。不要凭工具的返回值推断机器的状态。`,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, s.Capabilities)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "unexpected_inputs",
+		Title: "预期外的输入",
+		Description: `报告自上次工具调用以来，检测到的「不是本程序发的」输入。
+
+参数：无。
+
+返回：windows（有几段采样区间里出现了预期外的输入）、during_call（其中发生在工具调用执行期间的段数）、first_at / last_at、span_ms、path（指针大致走过的位置，最多 12 个点）、pointer_locked、sampled、note。
+
+**windows 是「区间数」，不是「输入次数」。** 底层只能读到「最后一次输入发生在什么时候」，数不出点了几下。两秒内点五下和点一下，看起来完全一样。所以这里给的是时间窗，不是一个看起来精确但没意义的数字。
+
+怎么实现的：每次工具调用前后各读一次「最后一次输入的 tick」和「指针位置」。落在本程序 SendInput 时间区间里的算自己的，其余算别人的。**没有装钩子，也没有定时轮询**——只在调用边界读，空闲时一次都不读。
+
+为什么要有这个工具：画面和你预期不符的时候，「工具坏了」和「有人动过」看起来一模一样。分不清这两者，就会去修一个本来没坏的工​具。
+
+必读的坑：
+- 默认情况下每次工具返回都会附一行提示，只有真的检测到时才有。这个工具是拿详情用的。
+- 游戏锁定指针时，指针位置不变，只能知道「有人动过」，不知道动在哪。
+- 键盘输入只能知道「有」，不知道是哪个键——读不到键值，这是不用钩子的代价。
+- 跨会话不保留：进程重启后计数从零开始。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.UnexpectedInputs)
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// ---- unexpected inputs ----
+
+// UnexpectedInputsIn has no parameters.
+type UnexpectedInputsIn struct{}
+
+// UnexpectedInputsOut is the simplified view of input this program did not send.
+type UnexpectedInputsOut struct {
+	// Windows is how many sampling intervals contained such input. It is not a count
+	// of inputs: the API cannot support that, and a precise-looking wrong number is
+	// worse than an honest interval count.
+	Windows    int      `json:"windows"`
+	DuringCall int      `json:"during_call,omitempty"`
+	FirstAt    string   `json:"first_at,omitempty"`
+	LastAt     string   `json:"last_at,omitempty"`
+	SpanMs     int      `json:"span_ms,omitempty"`
+	Path       []string `json:"path,omitempty"`
+	Locked     bool     `json:"pointer_locked,omitempty"`
+	Sampled    int      `json:"sampled"`
+	Note       string   `json:"note"`
+}
+
+// UnexpectedInputs reports what the detector saw since the last tool call.
+//
+// It is a separate tool rather than only a line on every result because the detail is
+// bulky and almost never needed: the one-line note answers "should I distrust this
+// result", and this answers "what exactly happened".
+func (s *Server) UnexpectedInputs(ctx context.Context, _ *mcp.CallToolRequest, _ UnexpectedInputsIn) (*mcp.CallToolResult, UnexpectedInputsOut, error) {
+	if s.Watch == nil {
+		return nil, UnexpectedInputsOut{}, fmt.Errorf("the input detector is not running in this build")
+	}
+	// A reading is taken here too, so calling this tool does not itself look like
+	// silence: without it, "windows: 0" would mean "nothing since the last call",
+	// which a reader could mistake for "nothing at all".
+	s.Watch.Observe(s.Desktop.SampleInput("unexpected_inputs"))
+	r := s.Watch.Drain()
+
+	out := UnexpectedInputsOut{
+		Windows:    r.Windows,
+		DuringCall: r.DuringCall,
+		FirstAt:    r.FirstAt,
+		LastAt:     r.LastAt,
+		SpanMs:     r.SpanMs,
+		Path:       r.Path,
+		Locked:     r.PointerLocked,
+		Sampled:    r.Sampled,
+	}
+	switch {
+	case r.Windows == 0:
+		out.Note = "自上次调用以来没有检测到预期外的输入。"
+	case r.DuringCall > 0:
+		out.Note = "有输入发生在工具调用执行期间。如果你怀疑某次操作没生效，先重新截图确认画面。"
+	default:
+		out.Note = "有输入发生在两次调用之间。可能是人在操作这台电脑；如果你要基于画面做下一步，先截一张新图。"
+	}
+	return nil, out, nil
+}
 
 // ---- screenshot ----
 

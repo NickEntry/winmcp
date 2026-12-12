@@ -21,6 +21,10 @@ import (
 
 var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
+	// kernel32 is bound for GetTickCount only. It is the same clock GetLastInputInfo
+	// reports, which is what lets a SendInput be bracketed and attributed without a
+	// hook.
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	// user32.dll
 	procSendInput          = user32.NewProc("SendInput")
@@ -36,6 +40,13 @@ var (
 	procGetClassNameW      = user32.NewProc("GetClassNameW")
 	procGetWindowThreadPID = user32.NewProc("GetWindowThreadProcessId")
 	procMapVirtualKeyW     = user32.NewProc("MapVirtualKeyW")
+	// GetLastInputInfo is the input detector's only source of "when was the last
+	// input". It is a read: nothing is installed, nothing is per-process, and it
+	// appears in no hook list. See internal/watch.
+	procGetLastInputInfo = user32.NewProc("GetLastInputInfo")
+	// GetTickCount comes from kernel32, and is the clock SendInput's effects are
+	// stamped with, so a send can be bracketed and attributed.
+	procGetTickCount = kernel32.NewProc("GetTickCount")
 )
 
 // GetCurrentThreadId is NOT bound here.
@@ -78,6 +89,8 @@ var requiredProcs = []struct {
 	{"user32.dll", "GetClassNameW", procGetClassNameW},
 	{"user32.dll", "GetWindowThreadProcessId", procGetWindowThreadPID},
 	{"user32.dll", "MapVirtualKeyW", procMapVirtualKeyW},
+	{"user32.dll", "GetLastInputInfo", procGetLastInputInfo},
+	{"kernel32.dll", "GetTickCount", procGetTickCount},
 }
 
 // VerifyBindings resolves every required export without calling it, and reports
@@ -208,15 +221,27 @@ func (in *winInput) setKey(k winKeybdInput) {
 // error. A zero return is what UIPI produces when the target has a higher
 // integrity level; silently ignoring it would make a click that never happened
 // look like one that did.
+//
+// It also records the tick this program sent at, which is the only thing that lets
+// the input detector tell this program's actions from a person's without a hook. The
+// record is the whole attribution mechanism: a sample whose input tick falls inside a
+// send bracket is ours, anything else is somebody else's.
 func sendInputs(events []winInput) error {
 	if len(events) == 0 {
 		return nil
 	}
+	before := tickCount()
 	n, _, err := procSendInput.Call(
 		uintptr(len(events)),
 		uintptr(unsafe.Pointer(&events[0])),
 		unsafe.Sizeof(events[0]),
 	)
+	// Recorded even when SendInput accepted nothing: a blocked send leaves the last
+	// input tick where it was, so attributing that bracket costs nothing and a
+	// partial send is still mostly ours.
+	after := tickCount()
+	noteSelfSend(before, after)
+
 	if int(n) == len(events) {
 		return nil
 	}
@@ -224,6 +249,12 @@ func sendInputs(events []winInput) error {
 		return fmt.Errorf("%w: SendInput accepted 0 of %d events (%v)", ErrInputBlocked, len(events), err)
 	}
 	return fmt.Errorf("%w: SendInput accepted %d of %d events", ErrInputBlocked, int(n), len(events))
+}
+
+// tickCount reads GetTickCount, the clock GetLastInputInfo reports in.
+func tickCount() uint32 {
+	r, _, _ := procGetTickCount.Call()
+	return uint32(r)
 }
 
 // cursorPos reads the pointer's virtual-screen position.

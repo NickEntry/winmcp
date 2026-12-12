@@ -50,6 +50,14 @@ var (
 	buildStamp = "unset"
 )
 
+// shutdownSettle is set by run() once the tool server exists, so the exit paths in
+// main can settle the machine even though os.Exit skips run()'s deferred calls.
+//
+// It is a package variable rather than a return value because the paths that need it
+// are the ones that do not return: an error exit, a panic. A nil value means the
+// server was never built, which is the only case where there is nothing to release.
+var shutdownSettle = func(string) {}
+
 func main() {
 	// A panic in the main goroutine would close a double-clicked window with a Go
 	// stack trace and nothing a person can act on. Catch it, print it, and hold the
@@ -57,6 +65,10 @@ func main() {
 	// bug impossible to report.
 	defer func() {
 		if r := recover(); r != nil {
+			// A panic can happen mid-action, with a key still down. Settle before the
+			// window closes: the process is about to disappear and nobody will be
+			// there to release it.
+			shutdownSettle("panic")
 			fmt.Fprintf(os.Stderr, "\nwinmcp %s (built %s) 崩了：%v\n\n%s\n", version, buildStamp, r, debug.Stack())
 			if platform.Console() {
 				platform.PauseForEnter("按回车键关闭这个窗口…")
@@ -73,6 +85,10 @@ func main() {
 		if platform.Console() {
 			platform.PauseForEnter("\n按回车键关闭这个窗口…")
 		}
+		// os.Exit skips deferred functions, so the settle that run() arranged would
+		// never happen here. This path is exactly where a failure is most likely to
+		// have left something held.
+		shutdownSettle("error exit")
 		os.Exit(1)
 	}
 }
@@ -234,14 +250,26 @@ func run() error {
 	// A held key must not survive the stop, and must not survive shutdown either: the
 	// process going away with W still down leaves the machine walking.
 	server.WireStopReleasesKeys()
-	defer func() {
-		if released := server.ReleaseHeldKeys(); len(released) > 0 {
-			logf("shutdown released held keys: %v", released)
-		}
-		if released := server.ReleaseHeldButtons(); len(released) > 0 {
-			logf("shutdown released held buttons: %v", released)
-		}
-	}()
+
+	// Shutdown has to settle the machine on every way out, not just the tidy one.
+	//
+	// A deferred call inside run() covers "run returned nil" and nothing else: os.Exit
+	// skips every deferred function, and main's error paths call it. Ctrl+C and
+	// SIGTERM do return from run(), but only after whatever is blocked on ctx notices
+	// — and a process killed while a script holds W never gets there at all.
+	//
+	// So the settle runs from main, once, from three triggers, and is idempotent
+	// because a person pressing Ctrl+C twice should not release things twice.
+	var settleOnce sync.Once
+	settle := func(why string) {
+		settleOnce.Do(func() {
+			if released := server.Settle(why); len(released) > 0 {
+				logf("shutdown (%s) settled: %v", why, released)
+			}
+		})
+	}
+	shutdownSettle = settle
+	defer settle("run returned")
 
 	logf("started version=%s config=%s %s", version, path, mgr.String())
 
@@ -255,6 +283,9 @@ func run() error {
 		Instructions: instructions(mgr.Settings().StopHotkey, mgr.Settings().ResumeHotkey),
 	})
 	server.Register(srv)
+	// Bracket every tool call with an input sample. Registered after the tools so it
+	// wraps them all; it only reacts to tools/call.
+	srv.AddReceivingMiddleware(server.InputWatchMiddleware())
 
 	// ---- network MCP endpoint ----
 

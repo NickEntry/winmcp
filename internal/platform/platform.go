@@ -14,6 +14,7 @@ import (
 	"image"
 
 	"winmcp/internal/coord"
+	"winmcp/internal/watch"
 )
 
 // Errors the tool layer turns into specific messages.
@@ -169,6 +170,12 @@ type Desktop interface {
 	// layer reports it alongside an action so a person reading the log knows
 	// where the input went — never what was typed.
 	Foreground(ctx context.Context) (string, error)
+	// SampleInput reads the last-input tick and the cursor position, for the
+	// detector that tells a person's actions from this program's.
+	//
+	// It is called twice per tool call and never on a timer. See internal/watch for
+	// why there is no hook and no polling loop.
+	SampleInput(label string) watch.Sample
 	// Close releases anything held (capture streams).
 	Close() error
 }

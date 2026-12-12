@@ -16,6 +16,67 @@ import (
 // historyDepth is how many finished jobs stay queryable.
 const historyDepth = 8
 
+// Settle stops any running script and lets go of everything held down.
+//
+// Three situations need the same thing, and they had three separate partial
+// implementations: the emergency stop released keys and buttons but left a script
+// running; shutdown released keys and buttons from a deferred call that os.Exit skips;
+// and script_abort cancelled a job but knew nothing about a second one. A machine
+// handed back to a person must not be walking, holding a button, or still being driven
+// by a job — so this is one function, called from all three.
+//
+// Order matters. The script is cancelled and awaited first: a script that is still
+// running when the keys are released will simply press them again on its next step,
+// and the caller would see "released" while the machine kept moving. Only after the
+// job has actually returned is it safe to say what is held.
+//
+// It returns what was released, for the log and for the reply. It never returns an
+// error: every caller is on a path where it must finish (a stop, an abort, a process
+// going away), and a failure to release one thing must not prevent releasing the rest.
+func (s *Server) Settle(reason string) []string {
+	var released []string
+
+	// 1. Stop the script, if any, and wait for it to actually return.
+	if id, ok := s.cancelRunningScript(); ok {
+		s.Logf("%s: cancelled script %s", reason, id)
+		released = append(released, "script:"+id)
+	}
+
+	// 2. Drop the alt_tab preset's belief. It is not a key, but a stale belief is
+	// what made a later open get downgraded to a step with no Tab press.
+	s.resetAltTab()
+
+	// 3. Let go of keys and buttons, and say which.
+	if keys := s.ReleaseHeldKeys(); len(keys) > 0 {
+		released = append(released, keys...)
+	}
+	if buttons := s.ReleaseHeldButtons(); len(buttons) > 0 {
+		released = append(released, buttons...)
+	}
+	return released
+}
+
+// cancelRunningScript cancels the running job and waits for the runner to return.
+//
+// The wait is bounded. A step blocked in a Win32 call cannot be interrupted from here,
+// and hanging a stop or a shutdown behind it would be worse than reporting that it is
+// still stopping.
+func (s *Server) cancelRunningScript() (string, bool) {
+	s.scriptMu.Lock()
+	j := s.script
+	s.scriptMu.Unlock()
+	if j == nil {
+		return "", false
+	}
+	j.cancel()
+	select {
+	case <-j.done:
+	case <-time.After(3 * time.Second):
+		s.Logf("script %s did not return within 3s of being cancelled", j.ID)
+	}
+	return j.ID, true
+}
+
 // job is one running script.
 type job struct {
 	ID      string
@@ -277,10 +338,10 @@ func (s *Server) ScriptAbort(_ context.Context, _ *mcp.CallToolRequest, in Scrip
 		return nil, ScriptAbortOut{ID: j.ID, Stopped: false, State: "stopping"},
 			fmt.Errorf("asked script %s to stop but it has not returned within 3s", j.ID)
 	}
-	released := s.ReleaseHeldKeys()
-	if buttons := s.ReleaseHeldButtons(); len(buttons) > 0 {
-		released = append(released, buttons...)
-	}
+	// The job has returned, so nothing will press anything again. Settle releases what
+	// it left down — and also anything else that was held before the script started,
+	// which the old code released only by accident of calling the same helpers.
+	released := s.Settle("script abort")
 	s.Logf("script %s aborted", j.ID)
 	return nil, ScriptAbortOut{ID: j.ID, Stopped: true, Released: released, State: "aborted"}, nil
 }

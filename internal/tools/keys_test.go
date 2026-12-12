@@ -255,6 +255,63 @@ func TestAltTabRequiresOpen(t *testing.T) {
 	}
 }
 
+// Releasing Alt by hand must end the alt_tab interaction too.
+//
+// This is the mistake that made alt_tab look broken on a real machine: open was
+// called, then Alt was released with key_up instead of commit, and the server kept
+// answering "already holding Alt". The next action=open was therefore downgraded to
+// a single step and reported tabs_total=0 — which reads exactly like a switcher that
+// does not appear, when in fact the key had been let go and the preset's belief
+// had not.
+func TestKeyUpAltClearsAltTabState(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	if _, _, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.AltTabActive() {
+		t.Fatal("open did not record the interaction")
+	}
+
+	_, out, err := s.KeyUp(context.Background(), nil, KeyUpIn{Key: "alt"})
+	if err != nil {
+		t.Fatalf("key_up: %v", err)
+	}
+	if !out.AltTabCleared {
+		t.Error("key_up(alt) did not report clearing the alt_tab interaction")
+	}
+	if s.AltTabActive() {
+		t.Fatal("the server still believes it is holding Alt after key_up(alt)")
+	}
+
+	// The next open must be a real open, not a silent downgrade to "step".
+	_, again, err := s.AltTab(context.Background(), nil, AltTabIn{Action: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Action != "open" {
+		t.Errorf("a fresh open became %q; a cleared interaction must open normally", again.Action)
+	}
+	if again.Tabs != 1 {
+		t.Errorf("tabs_total = %d, want 1 (one Tab press to raise the switcher)", again.Tabs)
+	}
+}
+
+// Releasing some other key must not touch the alt_tab interaction.
+func TestKeyUpOtherKeyLeavesAltTabAlone(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	s.AltTab(context.Background(), nil, AltTabIn{Action: "open"})
+	_, out, err := s.KeyUp(context.Background(), nil, KeyUpIn{Key: "w"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.AltTabCleared {
+		t.Error("releasing w cleared the alt_tab interaction")
+	}
+	if !s.AltTabActive() {
+		t.Fatal("releasing w dropped the alt_tab interaction")
+	}
+}
+
 func TestAltTabCommitReleasesAlt(t *testing.T) {
 	s, fd, _ := newTestServer(t)
 	s.AltTab(context.Background(), nil, AltTabIn{Action: "open"})

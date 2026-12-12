@@ -2,7 +2,11 @@
 
 package platform
 
-import "context"
+import (
+	"context"
+
+	"winmcp/internal/watch"
+)
 
 // unsupported is the backend on every non-Windows platform. It reports the
 // sentinel rather than pretending, so `go test ./...` on Linux exercises the
@@ -31,6 +35,12 @@ func (unsupported) KeyDown(context.Context, string) error         { return ErrUn
 func (unsupported) KeyUp(context.Context, string) error           { return ErrUnsupported }
 func (unsupported) Foreground(context.Context) (string, error)    { return "", ErrUnsupported }
 func (unsupported) Close() error                                  { return nil }
+
+// SampleInput has no source outside Windows, so it reports nothing rather than
+// inventing activity. A detector that cannot read must say "no data", not "all clear":
+// the second would teach a model that the absence of a note means nobody touched the
+// machine, when it means nothing was watching.
+func (unsupported) SampleInput(string) watch.Sample { return watch.Sample{} }
 
 func (unsupported) MoveRelative(context.Context, int, int, int) error { return ErrUnsupported }
 func (unsupported) MouseDown(context.Context, MouseButton) error      { return ErrUnsupported }

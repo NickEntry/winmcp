@@ -81,6 +81,10 @@ type KeyUpOut struct {
 	WasHeld bool     `json:"was_held"`
 	Held    []string `json:"held_now"`
 	Target  string   `json:"target"`
+	// AltTabCleared is set when this release also dropped the alt_tab preset's
+	// belief that it is holding Alt. Without that, the next action=open would be
+	// silently downgraded to "step", which looks like a broken switcher.
+	AltTabCleared bool `json:"alt_tab_cleared,omitempty"`
 }
 
 // KeyUp releases a chord.
@@ -101,8 +105,35 @@ func (s *Server) KeyUp(ctx context.Context, _ *mcp.CallToolRequest, in KeyUpIn) 
 	if err := s.releaseKey(ctx, c, wasHeld); err != nil {
 		return nil, KeyUpOut{}, err
 	}
-	s.Logf("key_up key=%q was_held=%v target=%q", c.Name, wasHeld, target)
-	return nil, KeyUpOut{Key: c.Name, WasHeld: wasHeld, Held: s.HeldKeys().Names(), Target: target}, nil
+	// Releasing Alt by hand ends the switcher interaction, so the preset must stop
+	// believing it owns Alt. Two places recorded the same fact — the key registry and
+	// altTab.active — and only the registry was updated here. The result was a server
+	// that had let go of Alt while still answering "already holding it", so the next
+	// action=open was downgraded to a single step with tabs_total=0, which reads
+	// exactly like "Alt+Tab does not work".
+	cleared := false
+	if isAltKey(c) && s.altTab.active {
+		s.altTab.active = false
+		cleared = true
+	}
+	s.Logf("key_up key=%q was_held=%v alt_tab_cleared=%v target=%q", c.Name, wasHeld, cleared, target)
+	return nil, KeyUpOut{Key: c.Name, WasHeld: wasHeld, Held: s.HeldKeys().Names(), Target: target, AltTabCleared: cleared}, nil
+}
+
+// isAltKey reports whether a chord is Alt itself (either hand, or the generic VK),
+// with no other modifier in play.
+//
+// It is what decides whether a manual key_up also ends the alt_tab interaction: a
+// person releasing Alt has ended it, whether or not they meant to.
+func isAltKey(c keyspec.Chord) bool {
+	if c.Mods != 0 {
+		return false
+	}
+	switch c.VK {
+	case 0x12, 0xA4, 0xA5: // VK_MENU, VK_LMENU, VK_RMENU
+		return true
+	}
+	return false
 }
 
 // holdKey presses a chord down and records it.
@@ -218,16 +249,16 @@ func (s *Server) WireStopReleasesKeys() {
 		return
 	}
 	s.State.SetStopHook(func(source safety.StopSource) {
-		// The preset's belief goes with the key: leaving it set would let a later commit
-		// "release" an Alt that is not down and report a switch that never happened.
-		s.resetAltTab()
-		if released := s.ReleaseHeldKeys(); len(released) > 0 {
-			s.Logf("emergency stop (%s) released held keys: %v", source, released)
-		}
-		// A held mouse button is the same hazard: in a game it keeps attacking or keeps
-		// turning the camera, which is the opposite of what a stop is for.
-		if released := s.ReleaseHeldButtons(); len(released) > 0 {
-			s.Logf("emergency stop (%s) released held buttons: %v", source, released)
+		// One call does all of it: cancel the running script and wait for it to
+		// return, drop the alt_tab belief, release every held key and button.
+		//
+		// The script has to go first. Releasing W while a script is between steps
+		// only means the script presses W again on its next step, and the person who
+		// pressed stop watches the character keep walking — the exact failure the
+		// stop exists to prevent.
+		released := s.Settle("emergency stop (" + string(source) + ")")
+		if len(released) > 0 {
+			s.Logf("emergency stop (%s) released: %v", source, released)
 		}
 	})
 }

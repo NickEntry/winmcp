@@ -182,3 +182,45 @@ func TestFrameIsOptIn(t *testing.T) {
 		t.Error("frame=true did not reach the capture")
 	}
 }
+
+// Combinations that cannot mean anything must be refused by name, not silently combined.
+//
+// Tiling cuts a picture into pieces; a frame puts rulers around it. Cut a framed picture
+// and every piece carries a fragment of a margin whose numbers describe the whole — pieces
+// that look valid and cannot be read. A grid is drawn ON the picture, which contradicts
+// the frame's entire promise that no pixel is drawn on.
+func TestIncompatibleScreenshotOptionsAreRefused(t *testing.T) {
+	s, _, _ := newTestServer(t)
+
+	yes := true
+	_, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{Frame: &yes, Tile: &yes})
+	if err == nil {
+		t.Fatal("frame+tile was accepted")
+	}
+	if !strings.Contains(err.Error(), "frame") || !strings.Contains(err.Error(), "tile") {
+		t.Errorf("the refusal does not name both options: %v", err)
+	}
+	// It must say what to do instead, not just that it is wrong.
+	if !strings.Contains(err.Error(), "not both") {
+		t.Errorf("the refusal does not say to choose: %v", err)
+	}
+
+	_, _, err = s.Screenshot(context.Background(), nil, ScreenshotIn{Frame: &yes, Grid: true})
+	if err == nil {
+		t.Fatal("frame+grid was accepted")
+	}
+	if !strings.Contains(err.Error(), "grid") {
+		t.Errorf("the refusal does not name grid: %v", err)
+	}
+
+	// Each on its own must still work.
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{Frame: &yes}); err != nil {
+		t.Errorf("frame alone was refused: %v", err)
+	}
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{Grid: true}); err != nil {
+		t.Errorf("grid alone was refused: %v", err)
+	}
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{Tile: &yes}); err != nil {
+		t.Errorf("tile alone was refused: %v", err)
+	}
+}

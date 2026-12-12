@@ -327,6 +327,19 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 	// image's size and the plan has to describe the image that actually arrives.
 	// PadX/PadY carry the margin into the plan, so a coordinate read off the framed
 	// picture still maps to the right screen pixel.
+	// Tiling happens BEFORE the frame, and the two are refused together by the caller.
+	//
+	// Splitting a framed picture cuts the rulers and the status line into different
+	// pieces: each tile then carries a fragment of a margin whose numbers describe the
+	// whole picture. There is no way to read that back. The tool layer refuses the
+	// combination outright rather than producing pieces nobody can interpret.
+	var tiles []Tile
+	if tileLimit > 0 {
+		if t := Split(out, tileLimit); len(t) > 1 {
+			tiles = t
+		}
+	}
+
 	var framedPadX, framedPadY int
 	pictureW, pictureH := out.Bounds().Dx(), out.Bounds().Dy()
 	if withFrame {
@@ -410,16 +423,6 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 					InsetCorner: insetCorner,
 				})
 			}
-		}
-	}
-
-	// Split last, on the finished picture: the mark and the grid are part of what the
-	// model is meant to read, so they belong inside the pieces rather than being
-	// applied to one piece and not another.
-	var tiles []Tile
-	if tileLimit > 0 {
-		if t := Split(out, tileLimit); len(t) > 1 {
-			tiles = t
 		}
 	}
 

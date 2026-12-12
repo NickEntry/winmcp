@@ -906,6 +906,22 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		tileLimit = platform.TileLimit
 	}
 	useFrame := in.Frame != nil && *in.Frame
+	// Frame and tile are refused together, not silently combined.
+	//
+	// Tiling cuts the picture into pieces; a frame puts rulers and a status line around
+	// it. Cut a framed picture and every piece carries a fragment of a margin whose
+	// numbers describe the whole — which cannot be read back. Refusing names the choice;
+	// combining would produce pieces that look valid and mean nothing.
+	if useFrame && in.Grid {
+		return nil, ScreenshotOut{}, fmt.Errorf(
+			"frame=true and grid=true cannot be combined: the frame's whole promise is that no pixel of the picture is drawn on, " +
+				"and a grid is drawn on the picture. The frame already carries rulers along two edges, which is the same information without covering anything")
+	}
+	if useFrame && tileLimit > 0 {
+		return nil, ScreenshotOut{}, fmt.Errorf(
+			"frame=true and tile=true cannot be combined: tiling would cut the rulers and the status line into different pieces, " +
+				"and each piece would carry numbers that describe the whole picture. Use frame for coordinates, or tile for detail, not both")
+	}
 
 	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
 		MonitorIndex:      idx,

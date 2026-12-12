@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"image"
 	"testing"
 
 	"winmcp/internal/coord"
@@ -84,5 +85,59 @@ func TestPlanForShotWithoutFrame(t *testing.T) {
 	}
 	if diff := my - 360; diff > 0.5 || diff < -0.5 {
 		t.Errorf("centre -> model y %.1f, want 360", my)
+	}
+}
+
+// A tiled picture must keep the whole picture's coordinate space.
+//
+// The pieces are the same screen cut up; a model reading piece B2 still has to name a
+// coordinate in the picture's space, because that is what the mouse tools take. If the
+// plan were built per piece, every coordinate would be relative to whichever piece the
+// model happened to look at — and nothing would say which.
+func TestTiledPlanKeepsTheWholePictureSpace(t *testing.T) {
+	const nativeW, nativeH = 3840, 2160
+	// A 4K screen at half scale: 1920x1080, which the tile limit does not split. Use
+	// native scale instead so tiling actually happens.
+	pictureW, pictureH := nativeW, nativeH
+	bounds := coord.Rect{X: 0, Y: 0, W: nativeW, H: nativeH}
+
+	plan, err := PlanForShot(0, `\\.\DISPLAY1`, bounds, nativeW, nativeH,
+		pictureW, pictureH, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The plan describes the whole picture, not a piece.
+	if plan.ScaledW != pictureW || plan.ScaledH != pictureH {
+		t.Errorf("plan covers %dx%d, want the whole %dx%d",
+			plan.ScaledW, plan.ScaledH, pictureW, pictureH)
+	}
+
+	// A point in what would be the second tile still converts against the whole.
+	const screenX, screenY = 3000, 1500
+	mx, my := plan.ScreenToModel(screenX, screenY)
+	if diff := mx - 3000; diff > 0.5 || diff < -0.5 {
+		t.Errorf("screen %d -> model x %.1f, want 3000 (the whole picture's space)", screenX, mx)
+	}
+	if diff := my - 1500; diff > 0.5 || diff < -0.5 {
+		t.Errorf("screen %d -> model y %.1f, want 1500", screenY, my)
+	}
+
+	// And the tiles cover that same space.
+	tiles := Split(image.NewNRGBA(image.Rect(0, 0, pictureW, pictureH)), TileLimit)
+	if len(tiles) < 2 {
+		t.Fatalf("a 4K picture produced %d tiles, want at least 2", len(tiles))
+	}
+	var maxX, maxY int
+	for _, tile := range tiles {
+		if tile.X+tile.W > maxX {
+			maxX = tile.X + tile.W
+		}
+		if tile.Y+tile.H > maxY {
+			maxY = tile.Y + tile.H
+		}
+	}
+	if maxX != pictureW || maxY != pictureH {
+		t.Errorf("tiles extend to %d,%d, want %d,%d", maxX, maxY, pictureW, pictureH)
 	}
 }

@@ -27,8 +27,15 @@ type job struct {
 	current int
 	log     []string
 	result  *script.Result
-	cancel  context.CancelFunc
-	done    chan struct{}
+	// finished is set when the job reaches a terminal state, and only then. It is
+	// what makes elapsed_ms a measurement instead of a moving number: computing
+	// time.Since(Started) on every snapshot kept growing after the job was done,
+	// so a finished 8-second script reported 8.9s, then 22s when asked again
+	// later. A caller comparing elapsed_ms across two polls saw time passing and
+	// concluded the script was still doing something.
+	finished time.Time
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // Status is a snapshot of a job.
@@ -47,12 +54,19 @@ type Status struct {
 func (j *job) snapshot() Status {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// A finished job reports the time it took, not the time since it started.
+	// Both fields are read under the same lock that the runner takes when it
+	// stamps finished, so a snapshot cannot see result set and finished unset.
+	end := j.finished
+	if end.IsZero() {
+		end = time.Now()
+	}
 	st := Status{
 		ID:        j.ID,
 		Name:      j.Name,
 		Step:      j.current,
 		Total:     len(j.Steps),
-		ElapsedMs: int(time.Since(j.Started).Milliseconds()),
+		ElapsedMs: int(end.Sub(j.Started).Milliseconds()),
 		Log:       append([]string(nil), j.log...),
 	}
 	if j.current > 0 && j.current <= len(j.Steps) {
@@ -153,6 +167,10 @@ func (s *Server) runScript(ctx context.Context, j *job) {
 
 	j.mu.Lock()
 	j.result = &res
+	// Stamped in the same critical section as result: snapshot() decides "done"
+	// from result, so if these two were written separately a reader could see a
+	// finished job whose elapsed time was still live.
+	j.finished = time.Now()
 	if res.Err != nil {
 		j.log = append(j.log, "stopped: "+res.Err.Error())
 	}

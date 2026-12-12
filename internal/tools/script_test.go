@@ -154,6 +154,56 @@ func TestOnlyOneScriptAtATime(t *testing.T) {
 	}
 }
 
+// A finished script's elapsed time must be a measurement, not a clock.
+//
+// It used to be computed as time.Since(Started) on every snapshot, so asking a
+// finished job twice gave two different answers and the number kept growing for
+// as long as the process lived. On a real machine an 8-second wait reported 8.9s
+// when first polled and 22s a while later, which reads exactly like "the script
+// is still doing something" — the opposite of what a terminal state means.
+func TestFinishedScriptElapsedTimeIsFrozen(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	_, out, err := s.ScriptRun(context.Background(), nil, ScriptRunIn{
+		Steps: []script.Step{{Op: "wait", Ms: 20}},
+	})
+	if err != nil {
+		t.Fatalf("script_run: %v", err)
+	}
+	var first Status
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, st, err := s.ScriptStatus(context.Background(), nil, ScriptStatusIn{ID: out.ID})
+		if err != nil {
+			t.Fatalf("script_status: %v", err)
+		}
+		if st.State != "running" {
+			first = st
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if first.State == "running" {
+		t.Fatal("the script never finished")
+	}
+
+	// Real time passes between the two reads. A live clock would move; a
+	// measurement must not.
+	time.Sleep(120 * time.Millisecond)
+	_, second, err := s.ScriptStatus(context.Background(), nil, ScriptStatusIn{ID: out.ID})
+	if err != nil {
+		t.Fatalf("script_status (second read): %v", err)
+	}
+	if second.ElapsedMs != first.ElapsedMs {
+		t.Errorf("elapsed_ms changed after the job finished: %d then %d; "+
+			"a finished job must report how long it took, not how long ago it started",
+			first.ElapsedMs, second.ElapsedMs)
+	}
+	if second.ElapsedMs > 2000 {
+		t.Errorf("elapsed_ms = %d for a 20ms wait; the number is not measuring the script",
+			second.ElapsedMs)
+	}
+}
+
 // A finished script must stay readable: "how did it end" is asked after it ends.
 func TestFinishedScriptRemainsQueryable(t *testing.T) {
 	s, _, _ := newTestServer(t)

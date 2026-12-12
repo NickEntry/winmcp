@@ -63,7 +63,7 @@ func TestMCPEndToEnd(t *testing.T) {
 		"type_text", "press_key", "key_down", "key_up", "keys_held",
 		"alt_tab", "script_run", "script_status", "script_abort",
 		"emergency_status", "emergency_resume", "capabilities",
-		"unexpected_inputs",
+		"unexpected_inputs", "list_windows", "screenshot_window",
 	}
 	for _, name := range want {
 		tool, ok := got[name]

@@ -43,6 +43,13 @@ type fakeDesktop struct {
 	// hold the backend at a known point in a script.
 	onKeyDown func(ctx context.Context, chord string)
 
+	// windows / windowShot / windowErr are the window-capture surface.
+	windows          []platform.Window
+	windowShot       *platform.Shot
+	windowErr        error
+	windowsErr       error
+	windowCaptureIDs []uint64
+
 	// inputTick and cursorPos are what SampleInput reports. Defaults describe a
 	// machine nobody is touching.
 	inputTick watch.Tick
@@ -139,6 +146,30 @@ func (f *fakeDesktop) ClickAt(_ context.Context, x, y int, b platform.MouseButto
 	f.cursor = platform.Cursor{X: x, Y: y}
 	f.mu.Unlock()
 	return nil
+}
+
+// windows is what Windows() reports; a test sets it when it needs a list.
+func (f *fakeDesktop) Windows(context.Context) ([]platform.Window, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.windowsErr != nil {
+		return nil, f.windowsErr
+	}
+	return append([]platform.Window(nil), f.windows...), nil
+}
+
+func (f *fakeDesktop) CaptureWindow(_ context.Context, req platform.WindowCaptureRequest) (*platform.Shot, error) {
+	f.mu.Lock()
+	f.windowCaptureIDs = append(f.windowCaptureIDs, req.ID)
+	shot, err := f.windowShot, f.windowErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if shot == nil {
+		return nil, errors.New("no window shot configured")
+	}
+	return shot, nil
 }
 
 func (f *fakeDesktop) DragRelative(_ context.Context, dx, dy int, button platform.MouseButton, _ int) error {
@@ -941,6 +972,12 @@ func callByName(t *testing.T, s *Server, name string) error {
 		return err
 	case "unexpected_inputs":
 		_, _, err := s.UnexpectedInputs(ctx, nil, UnexpectedInputsIn{})
+		return err
+	case "list_windows":
+		_, _, err := s.ListWindows(ctx, nil, ListWindowsIn{})
+		return err
+	case "screenshot_window":
+		_, _, err := s.ScreenshotWindow(ctx, nil, ScreenshotWindowIn{ID: 1})
 		return err
 	}
 	t.Fatalf("unknown tool %q", name)

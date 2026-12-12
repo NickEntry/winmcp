@@ -231,6 +231,48 @@ func (s *Server) Register(srv *mcp.Server) {
 	}, s.ListMonitors)
 
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "list_windows",
+		Title: "窗口列表",
+		Description: `列出可以单独截图的顶层窗口。
+
+参数（全部可选）：
+- title：只保留标题包含这段文字的窗口，不区分大小写。
+- app：只保留可执行文件名包含这段文字的窗口，例如 "msedge"。
+- include_hidden：连最小化和 DWM 隐藏的窗口一起列。
+
+返回：{windows[], count, note?}。每项含 id、title、class_name、app_name、pid、x/y/w/h（窗口在屏幕上的位置和大小，物理像素）、active、minimized、cloaked。
+
+用途：先列出窗口拿到 id，再调 screenshot_window 只截那一个。比截全屏再自己裁更省事，也不会因为别的窗口盖上来而变样。
+
+必读的坑：
+- **id 是窗口句柄，只在窗口活着的时候有效。** 存下来过一会儿再用会失败，那时重新列一次。
+- minimized 的窗口没有像素可截，会报错，先恢复它。
+- cloaked 的窗口（后台 UWP 应用、另一个虚拟桌面上的窗口）通常截出来是空白——它被列出来是为了让你知道有这个东西，不是为了让你截它。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.ListWindows)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "screenshot_window",
+		Title: "截取窗口",
+		Description: `只截一个窗口，不含屏幕上的其他东西。
+
+参数：
+- id（必填）：list_windows 给出的窗口 id。
+- downscale（可选）：返回图的最长边像素；省略用配置里的默认值，0 表示原始大小。
+
+返回：一个 image/png 内容块 + 一行摘要（窗口名、本图尺寸、窗口在屏幕的起点、scale、后端），以及结构化字段 window/window_id/image_width/screen_x/screen_y/backend/note。
+
+**坐标怎么用**：图上的 (x, y) 加上窗口原点就是屏幕像素。摘要里会直接写出这个加法，例如「屏幕 = (100 + x, 50 + y)」。用 mouse_click 时传 coord_space="screen" 就是屏幕像素。
+
+必读的坑：
+- **硬件加速的全屏游戏截不到。** PrintWindow 让窗口自己画自己，而游戏的 swapchain 不在那个路径里，截出来常常是纯色。这种情况用 screenshot 截显示器。
+- 被别的窗口盖住不影响——这正是不用截全屏的理由。
+- 窗口部分移出屏幕也能截到完整窗口，这是窗口截图相对屏幕截图的另一个好处。
+- 纯色结果会带 WARNING，别照着它点。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.ScreenshotWindow)
+
+	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "get_cursor",
 		Title: "读光标位置",
 		Description: `读指针当前位置，同时给物理像素和上一张截图的坐标。
@@ -1372,8 +1414,9 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 			"type_text", "press_key", "key_down", "key_up", "keys_held",
 			"alt_tab", "script_run", "script_status", "script_abort",
 			"emergency_status", "emergency_resume", "capabilities", "unexpected_inputs",
+			"list_windows", "screenshot_window",
 		},
-		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs"},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window"},
 		Limits: LimitsCaps{
 			CapturesUAC:            false,
 			CapturesFullscreenApps: "gdi-fallback",
@@ -1384,7 +1427,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
 			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

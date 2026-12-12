@@ -60,6 +60,31 @@ type Monitor struct {
 	Rotation    string  `json:"rotation,omitempty"`
 }
 
+// Window is one top-level window that can be captured on its own.
+//
+// Capturing a window instead of a display is what makes a screenshot usable when the
+// thing of interest is one window among several: no cropping by hand, no guessing which
+// part of the screen it occupies, and the picture does not change when another window is
+// dragged over it.
+type Window struct {
+	// ID is the handle. It is only valid while the window lives, so it is meant to be
+	// used immediately after being listed, not stored.
+	ID        uint64 `json:"id"`
+	Title     string `json:"title"`
+	ClassName string `json:"class_name"`
+	AppName   string `json:"app_name,omitempty"`
+	PID       int32  `json:"pid"`
+	// X, Y, W, H are the window's visible frame, in physical pixels on the virtual
+	// screen.
+	X, Y, W, H int
+	Active     bool `json:"active"`
+	Minimized  bool `json:"minimized"`
+	// Cloaked is set when DWM is hiding the window — a background UWP app, or a window
+	// on another virtual desktop. Such a window usually captures as blank, which looks
+	// identical to a failed capture unless it is reported.
+	Cloaked bool `json:"cloaked,omitempty"`
+}
+
 // Backend names a capture route as reported to the model.
 type Backend string
 
@@ -104,6 +129,14 @@ type CaptureRequest struct {
 	// Frame places the picture inside a margin that carries the rulers, the pointer
 	// position and a status line, so nothing is drawn over the screen itself.
 	Frame bool
+}
+
+// WindowCaptureRequest is a capture of one window.
+type WindowCaptureRequest struct {
+	// ID is the window handle, from [Window.ID].
+	ID uint64
+	// MaxEdge is the longest edge of the returned image; 0 keeps native size.
+	MaxEdge int
 }
 
 // Shot is one captured frame.
@@ -183,6 +216,11 @@ type Cursor struct {
 type Desktop interface {
 	// Monitors lists the displays, primary first.
 	Monitors(ctx context.Context) ([]Monitor, error)
+	// Windows lists the top-level windows that can be captured on their own.
+	Windows(ctx context.Context) ([]Window, error)
+	// CaptureWindow grabs one window. The result's Plan maps its pixels, so a
+	// coordinate read off the picture can be turned into a screen pixel.
+	CaptureWindow(ctx context.Context, req WindowCaptureRequest) (*Shot, error)
 	// Capture grabs one monitor. It also records the plan that later coordinate
 	// conversion uses, so a mouse call can be given image coordinates.
 	Capture(ctx context.Context, req CaptureRequest) (*Shot, error)

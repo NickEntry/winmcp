@@ -17,6 +17,10 @@ type unsupported struct{}
 func New() (Desktop, error) { return unsupported{}, nil }
 
 func (unsupported) Monitors(context.Context) ([]Monitor, error) { return nil, ErrUnsupported }
+func (unsupported) Windows(context.Context) ([]Window, error)   { return nil, ErrUnsupported }
+func (unsupported) CaptureWindow(context.Context, WindowCaptureRequest) (*Shot, error) {
+	return nil, ErrUnsupported
+}
 func (unsupported) Capture(context.Context, CaptureRequest) (*Shot, error) {
 	return nil, ErrUnsupported
 }

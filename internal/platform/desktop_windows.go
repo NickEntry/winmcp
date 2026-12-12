@@ -753,6 +753,94 @@ func (d *desktop) DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, bu
 			return err
 		}
 	}
+	if err := sendInputs([]winInput{u}); err != nil {
+		return err
+	}
+
+	// Check whether the pointer actually ended up where it was asked to go.
+	//
+	// This is the one failure mode this call cannot detect from SendInput's return: an
+	// application that has captured the pointer ignores absolute positioning, accepts
+	// the press and the release, and reports success — leaving the gesture as a click at
+	// wherever the pointer already was. Reading the position afterwards is the only way
+	// to tell that apart from a drag that worked, and reporting it is the difference
+	// between a caller knowing to try DragRelative and a caller believing a drag happened.
+	if cx, cy, cerr := cursorPos(); cerr == nil {
+		// Generous: the pointer lands within a few pixels of the target at most, and a
+		// small window move or a rounding difference should not be called a failure.
+		const tolerance = 4
+		if abs(cx-toX) > tolerance || abs(cy-toY) > tolerance {
+			return fmt.Errorf("%w: the pointer is at (%d,%d) after dragging to (%d,%d); "+
+				"the target likely captured the pointer, which ignores absolute positioning — "+
+				"use drag with dx/dy (relative) instead", ErrDragIgnored, cx, cy, toX, toY)
+		}
+	}
+	return nil
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// DragRelative presses, moves by a delta, and releases.
+//
+// It exists because DragFromTo cannot work on an application that has captured the
+// pointer. That call positions the pointer absolutely, and a captured pointer ignores
+// absolute positioning: the press and the release still arrive, so the whole gesture
+// degrades into "click where the pointer already is" and reports success. Nothing in the
+// return value says the drag never happened.
+//
+// A delta is the only motion such an application understands, which is why this is a
+// separate method rather than a flag on the other one: "drag from A to B" and "drag by
+// (dx,dy)" are different requests, and a captured pointer makes the first one meaningless.
+func (d *desktop) DragRelative(ctx context.Context, dx, dy int, button MouseButton, steps int) error {
+	down, up, err := buttonFlags(button)
+	if err != nil {
+		return err
+	}
+	if dx == 0 && dy == 0 {
+		return fmt.Errorf("dx and dy are both 0, which would drag nothing")
+	}
+	if steps <= 0 {
+		steps = 16
+	}
+	if steps > 128 {
+		steps = 128
+	}
+
+	var dn, u winInput
+	dn.setMouse(winMouseInput{Flags: down})
+	u.setMouse(winMouseInput{Flags: up})
+
+	// Press first, with nothing moved, so the application has a frame in which the
+	// button is down. A press and a move in the same batch is read as a click by
+	// frame-driven applications.
+	if err := sendInputs([]winInput{dn}); err != nil {
+		return err
+	}
+	stepDelay := DragStepDelay
+	if steps > 32 {
+		stepDelay = (2 * time.Second) / time.Duration(steps)
+	}
+	sentX, sentY := 0, 0
+	for i := 1; i <= steps; i++ {
+		tx := dx * i / steps
+		ty := dy * i / steps
+		var in winInput
+		in.setMouse(winMouseInput{Dx: int32(tx - sentX), Dy: int32(ty - sentY), Flags: mouseMove})
+		if err := sendInputs([]winInput{in}); err != nil {
+			_ = sendInputs([]winInput{u})
+			return err
+		}
+		sentX, sentY = tx, ty
+		if err := sleepCtx(ctx, stepDelay); err != nil {
+			_ = sendInputs([]winInput{u})
+			return err
+		}
+	}
 	return sendInputs([]winInput{u})
 }
 

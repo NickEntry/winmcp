@@ -28,6 +28,11 @@ var (
 	// ErrNoPlan is reported when a coordinate was given in model space before
 	// any screenshot established what model space is.
 	ErrNoPlan = errors.New("platform: no screenshot yet, so model coordinates have no meaning")
+	// ErrDragIgnored is reported when a drag completed but the pointer did not end up
+	// where it was asked to go, which is what happens when the target has captured the
+	// pointer: it ignores absolute positioning, accepts the press and release, and
+	// leaves the gesture as a click. The remedy is the relative form.
+	ErrDragIgnored = errors.New("platform: the drag was accepted but the pointer did not move to the target")
 	// ErrInputBlocked is reported when SendInput reported fewer events than it
 	// was given, which is what UIPI does when the target has a higher
 	// integrity level. It is an error rather than a silent no-op because a
@@ -198,7 +203,15 @@ type Desktop interface {
 	// ClickAt moves and clicks. count of 0 means 1.
 	ClickAt(ctx context.Context, x, y int, button MouseButton, count int) error
 	// DragFromTo presses at one point, moves in steps, and releases.
+	//
+	// It positions the pointer absolutely, so an application that has captured the
+	// pointer ignores it entirely: the press and release still arrive and the gesture
+	// becomes a click where the pointer already was. It reports ErrDragIgnored when the
+	// pointer did not end up at the target.
 	DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, button MouseButton, steps int) error
+	// DragRelative presses, moves by a delta, and releases. This is the form that works
+	// on a captured pointer.
+	DragRelative(ctx context.Context, dx, dy int, button MouseButton, steps int) error
 	// ScrollAt moves to a point and turns the wheel. A positive delta scrolls
 	// up (away from the user), matching the tool's documented sign.
 	ScrollAt(ctx context.Context, x, y, delta int) error

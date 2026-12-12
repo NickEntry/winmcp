@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -219,17 +220,29 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 
 // MouseDragIn are the parameters of mouse_drag.
 type MouseDragIn struct {
-	FromX      float64 `json:"from_x" jsonschema:"x of the press point"`
-	FromY      float64 `json:"from_y" jsonschema:"y of the press point"`
-	ToX        float64 `json:"to_x" jsonschema:"x of the release point"`
-	ToY        float64 `json:"to_y" jsonschema:"y of the release point"`
-	Button     string  `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
-	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
-	Monitor    *int    `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+	// Absolute form: from_x/from_y and to_x/to_y.
+	FromX float64 `json:"from_x,omitempty" jsonschema:"x of the press point (absolute form)"`
+	FromY float64 `json:"from_y,omitempty" jsonschema:"y of the press point (absolute form)"`
+	ToX   float64 `json:"to_x,omitempty" jsonschema:"x of the release point (absolute form)"`
+	ToY   float64 `json:"to_y,omitempty" jsonschema:"y of the release point (absolute form)"`
+	// Relative form: dx/dy, which is the only one a captured pointer understands.
+	//
+	// Pointers so a zero delta is distinguishable from an omitted field: (0,0) is a
+	// mistake worth naming, and an omitted dx is a different request entirely.
+	DX *int `json:"dx,omitempty" jsonschema:"relative form: horizontal pixels to drag. Use this when the target has captured the pointer (a 3D game): it ignores absolute positioning, so the absolute form silently does nothing there"`
+	DY *int `json:"dy,omitempty" jsonschema:"relative form: vertical pixels to drag"`
+
+	Button     string `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	CoordSpace string `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
+	Monitor    *int   `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
 }
 
 // MouseDragOut reports the drag.
 type MouseDragOut struct {
+	// DX, DY and Relative are set for the relative form.
+	DX          int    `json:"dx,omitempty"`
+	DY          int    `json:"dy,omitempty"`
+	Relative    bool   `json:"relative,omitempty"`
 	FromScreenX int    `json:"from_screen_x"`
 	FromScreenY int    `json:"from_screen_y"`
 	ToScreenX   int    `json:"to_screen_x"`
@@ -242,6 +255,42 @@ type MouseDragOut struct {
 func (s *Server) MouseDrag(ctx context.Context, _ *mcp.CallToolRequest, in MouseDragIn) (*mcp.CallToolResult, MouseDragOut, error) {
 	if err := s.writeGuard("mouse_drag"); err != nil {
 		return nil, MouseDragOut{}, err
+	}
+	// Relative form: press, move by a delta, release. This is the only form a target
+	// that captured the pointer can act on.
+	if in.DX != nil || in.DY != nil {
+		if in.FromX != 0 || in.FromY != 0 || in.ToX != 0 || in.ToY != 0 {
+			return nil, MouseDragOut{}, fmt.Errorf(
+				"give either from_x/from_y and to_x/to_y (absolute), or dx/dy (relative), not both")
+		}
+		dx, dy := 0, 0
+		if in.DX != nil {
+			dx = *in.DX
+		}
+		if in.DY != nil {
+			dy = *in.DY
+		}
+		if dx == 0 && dy == 0 {
+			return nil, MouseDragOut{}, fmt.Errorf("dx and dy are both 0, which would drag nothing")
+		}
+		button := platform.MouseButton(in.Button)
+		if button == "" {
+			button = platform.ButtonLeft
+		}
+		target := s.describeTarget(ctx)
+		before, _ := s.Desktop.Cursor(ctx)
+		if err := s.Desktop.DragRelative(ctx, dx, dy, button, 0); err != nil {
+			return nil, MouseDragOut{}, err
+		}
+		after, _ := s.Desktop.Cursor(ctx)
+		s.Logf("mouse_drag relative d=(%d,%d) from=(%d,%d) to=(%d,%d) button=%s target=%q",
+			dx, dy, before.X, before.Y, after.X, after.Y, button, target)
+		return nil, MouseDragOut{
+			DX: dx, DY: dy, Relative: true,
+			FromScreenX: before.X, FromScreenY: before.Y,
+			ToScreenX: after.X, ToScreenY: after.Y,
+			Button: string(button), Target: target,
+		}, nil
 	}
 	fx, fy, _, err := s.resolve(in.FromX, in.FromY, in.CoordSpace, in.Monitor)
 	if err != nil {
@@ -257,6 +306,16 @@ func (s *Server) MouseDrag(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 	}
 	target := s.describeTarget(ctx)
 	if err := s.Desktop.DragFromTo(ctx, fx, fy, tx, ty, button, 0); err != nil {
+		// The drag was accepted but the pointer did not arrive. Say what that means and
+		// what to do, rather than passing the platform error through: the remedy is a
+		// different call, and a caller reading "the pointer did not move" would retry the
+		// same thing.
+		if errors.Is(err, platform.ErrDragIgnored) {
+			return nil, MouseDragOut{}, fmt.Errorf(
+				"the drag was accepted but the pointer stayed put, which means the target has captured the pointer "+
+					"(a 3D game does this) and ignores absolute positioning. Use the relative form instead: "+
+					"mouse_drag(dx=..., dy=...) drags from wherever the pointer is now. Underlying: %w", err)
+		}
 		return nil, MouseDragOut{}, err
 	}
 	s.Logf("mouse_drag from=(%d,%d) to=(%d,%d) button=%s coords=%s target=%q",

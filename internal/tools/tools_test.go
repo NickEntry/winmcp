@@ -141,6 +141,10 @@ func (f *fakeDesktop) ClickAt(_ context.Context, x, y int, b platform.MouseButto
 	return nil
 }
 
+func (f *fakeDesktop) DragRelative(_ context.Context, dx, dy int, button platform.MouseButton, _ int) error {
+	return f.record(fmt.Sprintf("dragrel(%d,%d,%s)", dx, dy, button))
+}
+
 func (f *fakeDesktop) DragFromTo(_ context.Context, fx, fy, tx, ty int, b platform.MouseButton, steps int) error {
 	return f.record(fmt.Sprintf("drag(%d,%d,%d,%d,%s)", fx, fy, tx, ty, b))
 }

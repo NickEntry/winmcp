@@ -20,16 +20,22 @@ import (
 	"strings"
 
 	"winmcp/internal/keyspec"
+	"winmcp/internal/platform"
 )
 
 // Defaults.
 const (
 	DefaultStopHotkey   = "ctrl+alt+pause"
 	DefaultResumeHotkey = "ctrl+alt+home"
-	DefaultDownscale    = 1280
-	DefaultListen       = "127.0.0.1:8790"
-	DefaultMCPListen    = "127.0.0.1:8791"
-	DefaultMCPPath      = "/mcp"
+	// DefaultScale is half: exact on every common resolution, and enough to judge a
+	// layout without paying for pixels a model does not read.
+	DefaultScale = "1/2"
+	// DefaultDownscale is the pixel count that corresponds to DefaultScale on a
+	// 1920-wide screen. Only used to fill in a config written before Scale existed.
+	DefaultDownscale = 960
+	DefaultListen    = "127.0.0.1:8790"
+	DefaultMCPListen = "127.0.0.1:8791"
+	DefaultMCPPath   = "/mcp"
 	// MinTokenLength is the shortest token accepted for a non-loopback bind. Short
 	// enough to type, long enough that guessing it over the network is not a plan.
 	MinTokenLength = 16
@@ -38,8 +44,20 @@ const (
 // Screenshot holds the defaults the screenshot tool applies when a call omits a
 // field.
 type Screenshot struct {
+	// Scale is the fraction of native resolution kept: "1", "1/2" or "1/4".
+	//
+	// A fraction rather than a pixel count because a fraction is exact. At 1/2 one
+	// model pixel covers exactly 2x2 physical pixels on any screen, so a coordinate
+	// read off the picture maps to one physical pixel with no rounding — which is the
+	// difference between a click that lands and a click that is one pixel off.
+	//
+	// Downscale (a longest-edge pixel count) is still read for compatibility with a
+	// config written before this existed; Scale wins when both are present.
+	Scale string `json:"scale,omitempty"`
 	// Downscale is the longest edge of the returned image; 0 keeps native size.
-	Downscale int `json:"downscale"`
+	//
+	// Deprecated: use Scale. Kept so an older config keeps working.
+	Downscale int `json:"downscale,omitempty"`
 	// Backend is "auto", "dxgi" or "gdi".
 	Backend string `json:"backend"`
 	// MonitorIndex is the display captured when a call omits one; -1 is the
@@ -102,7 +120,7 @@ func Default() *Config {
 		StopHotkey:   DefaultStopHotkey,
 		ResumeHotkey: DefaultResumeHotkey,
 		Screenshot: Screenshot{
-			Downscale:    DefaultDownscale,
+			Scale:        DefaultScale,
 			Backend:      "auto",
 			MonitorIndex: -1,
 		},
@@ -178,6 +196,11 @@ func (c *Config) Validate() error {
 	}
 	if stop.VK == resume.VK && stop.Mods == resume.Mods {
 		return fmt.Errorf("stop_hotkey and resume_hotkey are both %q; pressing it would stop and clear at once", stop.Name)
+	}
+	if c.Screenshot.Scale != "" {
+		if _, err := platform.ParseScale(c.Screenshot.Scale); err != nil {
+			return fmt.Errorf("screenshot.scale: %w", err)
+		}
 	}
 	if c.Screenshot.Downscale < 0 {
 		return fmt.Errorf("screenshot.downscale = %d; use 0 for native size or a positive longest edge", c.Screenshot.Downscale)

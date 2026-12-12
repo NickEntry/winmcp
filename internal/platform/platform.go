@@ -93,6 +93,9 @@ type CaptureRequest struct {
 	// CursorInsetCorner places the inset: "br", "bl", "tr", "tl", "none", or
 	// "separate" to return the zoom as its own image instead of pasting it.
 	CursorInsetCorner string
+	// TileLimit splits the picture into pieces no longer than this on either edge, so
+	// a client that shrinks large images cannot destroy the detail. 0 means no split.
+	TileLimit int
 }
 
 // Shot is one captured frame.
@@ -127,6 +130,9 @@ type Shot struct {
 	// Zoom is the magnified view around the pointer, when the caller asked for it as a
 	// separate image. Nil otherwise.
 	Zoom image.Image
+	// Tiles are the pieces the picture was cut into, when a tile limit was given and
+	// the picture exceeded it. Empty means the picture was delivered whole.
+	Tiles []Tile
 }
 
 // MouseButton names a button.

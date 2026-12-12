@@ -52,6 +52,16 @@ type Plan struct {
 	NativeW, NativeH int
 	// ScaledW/ScaledH is the image size handed to the model.
 	ScaledW, ScaledH int
+	// PadX/PadY are how far the monitor's own image sits from the top-left of the
+	// picture the model was given, in model pixels.
+	//
+	// A screenshot may be delivered inside a frame — a margin carrying coordinate
+	// rulers and a status line, so nothing is drawn over the screen itself. When
+	// that happens the model's (0,0) is the frame's corner, not the monitor's, and
+	// every conversion has to subtract the margin first. Keeping the offset here
+	// rather than in the caller is what stops "the click is 44 px off" from being
+	// possible: the only code that knows about the frame is the code that built it.
+	PadX, PadY int
 	// FX and FY are model pixels per physical pixel along each axis. They are
 	// two numbers rather than one because rounding the scaled size to whole
 	// pixels changes the two ratios by different amounts: 2560x1440 at a 1366
@@ -119,6 +129,17 @@ func PlanFromSizes(index int, deviceName string, bounds Rect, nativeW, nativeH, 
 	}, nil
 }
 
+// WithPad returns the plan for an image that has a frame of the given size around
+// the monitor's own pixels.
+//
+// The frame is added after scaling, so it is measured in model pixels and does not
+// change FX/FY. Content size grows by the padding; every conversion accounts for it.
+func (p Plan) WithPad(padX, padY, padW, padH int) Plan {
+	p.PadX, p.PadY = padX, padY
+	p.ScaledW, p.ScaledH = padW, padH
+	return p
+}
+
 // ModelToDisplay converts a point on the model's image to physical pixels on
 // this monitor.
 //
@@ -143,6 +164,10 @@ func (p Plan) ModelToDisplay(x, y float64) (int, int) {
 	if p.FX <= 0 || p.FY <= 0 {
 		return 0, 0
 	}
+	// Undo the frame first: a coordinate the model read off the picture includes the
+	// margin, and the monitor's own pixels start after it.
+	x -= float64(p.PadX)
+	y -= float64(p.PadY)
 	// The epsilon absorbs floating-point error so that a point which is
 	// mathematically on a pixel boundary does not floor to the pixel below it.
 	px := math.Floor(x/p.FX + 1e-9)
@@ -154,7 +179,7 @@ func (p Plan) ModelToDisplay(x, y float64) (int, int) {
 // It is the exact inverse of ModelToDisplay on the pixel grid, so a point
 // reported by get_cursor and echoed back lands on the same pixel.
 func (p Plan) DisplayToModel(x, y int) (float64, float64) {
-	return float64(x) * p.FX, float64(y) * p.FY
+	return float64(x)*p.FX + float64(p.PadX), float64(y)*p.FY + float64(p.PadY)
 }
 
 // ModelToScreen converts a point on the model's image straight to virtual

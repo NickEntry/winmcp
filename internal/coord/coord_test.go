@@ -172,3 +172,39 @@ func TestEmptyRect(t *testing.T) {
 		t.Error("NewPlan accepted an empty rectangle")
 	}
 }
+
+// A framed image must map back to the right screen pixel.
+//
+// This is the failure that would be invisible until someone clicked: a picture with a
+// margin around it, coordinates read off it, and every click off by the margin. The
+// round trip is what has to hold.
+func TestPadRoundTrip(t *testing.T) {
+	base, err := PlanFromSizes(0, `\\.\DISPLAY1`, Rect{X: 0, Y: 0, W: 1920, H: 1080}, 1920, 1080, 1280, 720)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A 44px margin on every side.
+	const pad = 44
+	framed := base.WithPad(pad, pad, 1280+pad*2, 720+pad*2)
+
+	// The monitor's top-left is at the margin, not at the frame's corner.
+	if mx, my := framed.DisplayToModel(0, 0); mx != pad || my != pad {
+		t.Errorf("display (0,0) -> model (%v,%v), want (%d,%d)", mx, my, pad, pad)
+	}
+	// And back.
+	if dx, dy := framed.ModelToDisplay(pad, pad); dx != 0 || dy != 0 {
+		t.Errorf("model (%d,%d) -> display (%d,%d), want (0,0)", pad, pad, dx, dy)
+	}
+	// The far corner.
+	if mx, my := framed.DisplayToModel(1919, 1079); mx < pad || my < pad {
+		t.Errorf("far corner mapped inside the margin: (%v,%v)", mx, my)
+	}
+	if dx, dy := framed.ModelToDisplay(float64(pad)+640, float64(pad)+360); dx != 960 || dy != 540 {
+		t.Errorf("centre of the screen mapped to (%d,%d), want (960,540)", dx, dy)
+	}
+
+	// Clicking inside the margin must clamp to the screen edge, not fall outside it.
+	if dx, dy := framed.ModelToDisplay(0, 0); dx != 0 || dy != 0 {
+		t.Errorf("a point in the margin mapped to (%d,%d), want the screen's top-left", dx, dy)
+	}
+}

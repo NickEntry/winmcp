@@ -187,13 +187,13 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	emptySince := d.dxgiEmptyAt[index]
 	d.mu.Unlock()
 	if shouldSkipDXGI(want, emptySince, time.Now()) {
-		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner); gerr == nil && !s.Uniform {
+		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit); gerr == nil && !s.Uniform {
 			s.Note = "dxgi was returning empty frames on this monitor (a fullscreen application); using gdi"
 			return s, nil
 		}
 	}
 
-	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner)
+	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	// the normal outcome, so the fallback runs before the caller ever sees it.
 	// Remember it per monitor so the next call does not pay for the blank attempt
 	// again; a frame with content clears the memory.
-	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner)
+	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit)
 	if ferr != nil {
 		// The duplication frame stands; its warning already says the capture may be
 		// empty, and the fallback failure is worth reporting alongside it.
@@ -236,7 +236,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 }
 
 // captureOnce performs one capture with one backend.
-func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool, cursorMark bool, zoomRadius, zoomScale int, insetCorner string) (*Shot, error) {
+func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool, cursorMark bool, zoomRadius, zoomScale int, insetCorner string, tileLimit int) (*Shot, error) {
 	// The capture is always taken at the monitor's native pixel size, and the
 	// downscale happens in Go afterwards.
 	//
@@ -330,6 +330,18 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 	// It is drawn after the plan is built so the screen-to-image conversion uses the
 	// plan derived from the image actually being returned. Doing it earlier meant
 	// converting with a plan that did not exist yet.
+	// The pointer is READ, never drawn, when the zoom travels separately.
+	//
+	// A mark on the full picture is a mark on top of something. The corner is not the
+	// problem — the crosshair itself sits on the exact pixel the model is trying to
+	// inspect, and a coordinate label sits on top of whatever was in that corner. On a
+	// real client the label landed on the game's own version string. Since the second
+	// image exists precisely to show the pointer in detail, the first one does not need
+	// to point at it at all: a standard, unmodified screenshot is worth more than an
+	// annotated one that may hide the thing being looked for.
+	//
+	// The pasted-inset modes (br/bl/tr/tl) still draw, because a caller choosing one is
+	// explicitly asking for a single annotated picture.
 	var cursor *Cursor
 	var zoomImg image.Image
 	if cursorMark {
@@ -341,24 +353,30 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 			if zoomScale > 0 {
 				zoom = zoomScale
 			}
-			// "separate" means the zoom becomes its own image rather than a box pasted
-			// over a corner of the screenshot. A pasted box hides whatever was in that
-			// corner, and no corner is safe in every application.
-			markCorner := insetCorner
 			if insetCorner == "separate" {
-				markCorner = "none"
 				if zoomRadius > 0 && zoom > 0 {
 					zoomImg = ZoomCrop(out, mx, my, zoomRadius, zoom)
 				}
+			} else if insetCorner != "none" {
+				out = DrawCursorMark(out, CursorMark{
+					X:           mx,
+					Y:           my,
+					Visible:     cur.Visible,
+					ZoomRadius:  zoomRadius,
+					ZoomScale:   zoom,
+					InsetCorner: insetCorner,
+				})
 			}
-			out = DrawCursorMark(out, CursorMark{
-				X:           mx,
-				Y:           my,
-				Visible:     cur.Visible,
-				ZoomRadius:  zoomRadius,
-				ZoomScale:   zoom,
-				InsetCorner: markCorner,
-			})
+		}
+	}
+
+	// Split last, on the finished picture: the mark and the grid are part of what the
+	// model is meant to read, so they belong inside the pieces rather than being
+	// applied to one piece and not another.
+	var tiles []Tile
+	if tileLimit > 0 {
+		if t := Split(out, tileLimit); len(t) > 1 {
+			tiles = t
 		}
 	}
 
@@ -378,6 +396,7 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		Plan:         plan,
 		Cursor:       cursor,
 		Zoom:         zoomImg,
+		Tiles:        tiles,
 	}, nil
 }
 

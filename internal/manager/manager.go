@@ -42,6 +42,7 @@ type Settings struct {
 	StopHotkey   string
 	ResumeHotkey string
 	Downscale    int
+	Scale        string
 	Backend      string
 	MonitorIndex int
 	LogFile      string
@@ -108,6 +109,7 @@ func (m *Manager) apply(cfg *config.Config) {
 		StopHotkey:     stop.Name,
 		ResumeHotkey:   resume.Name,
 		Downscale:      cfg.Screenshot.Downscale,
+		Scale:          cfg.Screenshot.Scale,
 		Backend:        cfg.Screenshot.Backend,
 		MonitorIndex:   cfg.Screenshot.MonitorIndex,
 		LogFile:        cfg.LogFile,
@@ -404,7 +406,7 @@ func (m *Manager) String() string {
 	return strings.Join([]string{
 		"stop=" + sett.StopHotkey,
 		"resume=" + sett.ResumeHotkey,
-		fmt.Sprintf("downscale=%d", sett.Downscale),
+		fmt.Sprintf("scale=%s", sett.Scale),
 		"backend=" + sett.Backend,
 	}, " ")
 }

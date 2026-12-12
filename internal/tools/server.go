@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
+	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -56,6 +57,8 @@ type SettingsSnapshot struct {
 	StopHotkey   string
 	ResumeHotkey string
 	Downscale    int
+	// Scale is the configured fraction; empty means use Downscale.
+	Scale        string
 	Backend      string
 	MonitorIndex int
 }
@@ -747,6 +750,15 @@ type ScreenshotIn struct {
 	CursorZoom *int `json:"cursor_zoom,omitempty" jsonschema:"half-size of the magnified inset around the pointer, in source pixels; omit for 75, 0 to disable. 75 shows the pointer and what it is on; larger covers more of the picture"`
 	// CursorZoomScale multiplies the inset.
 	CursorZoomScale *int `json:"cursor_zoom_scale,omitempty" jsonschema:"how much the inset magnifies; omit for 2. 1 means no magnification, 3 or 4 for very small UI"`
+	// Scale is the fraction of native resolution, as "1", "1/2" or "1/4".
+	//
+	// It is offered alongside downscale because a fraction is exact: at 1/2 one model
+	// pixel covers exactly 2x2 physical pixels, so a coordinate read off the picture
+	// maps to one physical pixel with no rounding. A pixel count like 1280 does not
+	// have that property on any screen that is not 2560 wide.
+	Scale *string `json:"scale,omitempty" jsonschema:"fraction of native resolution: \"1\", \"1/2\" (default) or \"1/4\". 1/2 is exact — one model pixel covers exactly 2x2 screen pixels — which makes coordinates land precisely. Overrides downscale when both are given"`
+	// Tile splits the picture so a client's own downscale cannot destroy the detail.
+	Tile *bool `json:"tile,omitempty" jsonschema:"split the picture into pieces whose longest edge is under 1800, so a client that shrinks large images cannot destroy detail. Use it when you need to READ something small, not for routine looking: every piece is a separate image and costs tokens"`
 	// CursorInset places the magnified inset. A caller's choice because what it covers
 	// is application-specific.
 	CursorInset *string `json:"cursor_inset,omitempty" jsonschema:"where the magnified view goes: \"separate\" (default) returns it as a SECOND image block so it covers nothing; \"br\"/\"bl\"/\"tr\"/\"tl\" paste it into a corner of the screenshot; \"none\" omits it"`
@@ -811,6 +823,35 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	if in.Downscale != nil {
 		maxEdge = *in.Downscale
 	}
+	// scale wins over downscale when both are given: a caller who names a fraction has
+	// said something exact, and silently honouring the pixel count instead would be the
+	// kind of quiet override that produces "the coordinates are off" later.
+	// The call's own scale wins; otherwise the configured one; otherwise the pixel
+	// count. A fraction is exact and a pixel count is not, so the fraction is preferred
+	// wherever one is available.
+	scaleText := ""
+	if in.Scale != nil {
+		scaleText = *in.Scale
+	} else if cfg.Scale != "" {
+		scaleText = cfg.Scale
+	}
+	if scaleText != "" {
+		sc, err := platform.ParseScale(scaleText)
+		if err != nil {
+			return nil, ScreenshotOut{}, err
+		}
+		if mon, err := s.Desktop.Monitors(ctx); err == nil && len(mon) > 0 {
+			idx := 0
+			if in.MonitorIndex != nil {
+				idx = *in.MonitorIndex
+			} else if cfg.MonitorIndex >= 0 {
+				idx = cfg.MonitorIndex
+			}
+			if idx >= 0 && idx < len(mon) {
+				maxEdge = sc.LongEdge(mon[idx].PixelWidth, mon[idx].PixelHeight)
+			}
+		}
+	}
 	backend := in.Backend
 	if backend == "" {
 		backend = cfg.Backend
@@ -857,6 +898,11 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		return nil, ScreenshotOut{}, fmt.Errorf("cursor_inset=%q; use \"separate\", \"br\", \"bl\", \"tr\", \"tl\" or \"none\"", inset)
 	}
 
+	tileLimit := 0
+	if in.Tile != nil && *in.Tile {
+		tileLimit = platform.TileLimit
+	}
+
 	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
 		MonitorIndex:      idx,
 		MaxEdge:           maxEdge,
@@ -867,6 +913,7 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		CursorZoomRadius:  zoom,
 		CursorZoomScale:   zoomScale,
 		CursorInsetCorner: inset,
+		TileLimit:         tileLimit,
 	})
 	if err != nil {
 		return nil, ScreenshotOut{}, err
@@ -979,14 +1026,38 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	if out.Warning != "" {
 		summary += "\nWARNING: " + out.Warning
 	}
-	content := []mcp.Content{
-		&mcp.ImageContent{MIMEType: "image/png", Data: buf.Bytes()},
-	}
-	if zoomBuf.Len() > 0 {
-		content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: zoomBuf.Bytes()})
+	content := []mcp.Content{}
+	if len(shot.Tiles) > 0 {
+		// Tiled: the pieces replace the whole picture, because sending both would
+		// double the tokens and the whole picture is the one the client would shrink.
+		for _, tile := range shot.Tiles {
+			var tb bytes.Buffer
+			if err := png.Encode(&tb, tile.Image); err != nil {
+				return nil, ScreenshotOut{}, fmt.Errorf("encoding tile %s as PNG: %w", tile.Label, err)
+			}
+			content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: tb.Bytes()})
+		}
+		summary += "\n这张图被切成 " + fmt.Sprint(len(shot.Tiles)) + " 块发出，每块长边 ≤ " +
+			fmt.Sprint(platform.TileLimit) + "，避免客户端再压一次。按 " +
+			tilesLegend(shot.Tiles) + " 的顺序排列；坐标仍按整张图的坐标系（见上方 本图 WxH）。"
+	} else {
+		content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: buf.Bytes()})
+		if zoomBuf.Len() > 0 {
+			content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: zoomBuf.Bytes()})
+		}
 	}
 	content = append(content, &mcp.TextContent{Text: summary})
 	return &mcp.CallToolResult{Content: content}, out, nil
+}
+
+// tilesLegend names the pieces in the order they were sent, so a model can tell which
+// picture is which without guessing from content.
+func tilesLegend(tiles []platform.Tile) string {
+	parts := make([]string, 0, len(tiles))
+	for _, t := range tiles {
+		parts = append(parts, fmt.Sprintf("%s(%d,%d %dx%d)", t.Label, t.X, t.Y, t.W, t.H))
+	}
+	return strings.Join(parts, " → ")
 }
 
 // rememberPlan caches a plan for later coordinate conversion.

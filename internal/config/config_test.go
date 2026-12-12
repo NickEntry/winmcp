@@ -26,8 +26,10 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if c.ResumeHotkey != DefaultResumeHotkey {
 		t.Errorf("resume = %q, want the default", c.ResumeHotkey)
 	}
-	if c.Screenshot.Downscale != DefaultDownscale {
-		t.Errorf("downscale = %d, want the default", c.Screenshot.Downscale)
+	// The default now lives in Scale, not Downscale: a fraction is exact and a pixel
+	// count is not, so a config that says nothing gets the fraction.
+	if c.Screenshot.Scale != DefaultScale {
+		t.Errorf("scale = %q, want the default %q", c.Screenshot.Scale, DefaultScale)
 	}
 	if c.UI.Listen != DefaultListen {
 		t.Errorf("listen = %q, want the default", c.UI.Listen)

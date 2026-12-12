@@ -749,7 +749,7 @@ type ScreenshotIn struct {
 	CursorZoomScale *int `json:"cursor_zoom_scale,omitempty" jsonschema:"how much the inset magnifies; omit for 2. 1 means no magnification, 3 or 4 for very small UI"`
 	// CursorInset places the magnified inset. A caller's choice because what it covers
 	// is application-specific.
-	CursorInset *string `json:"cursor_inset,omitempty" jsonschema:"where to put the magnified inset: \"br\" (default), \"bl\", \"tr\", \"tl\" or \"none\". Pick the corner that covers the least of what you need to see"`
+	CursorInset *string `json:"cursor_inset,omitempty" jsonschema:"where the magnified view goes: \"separate\" (default) returns it as a SECOND image block so it covers nothing; \"br\"/\"bl\"/\"tr\"/\"tl\" paste it into a corner of the screenshot; \"none\" omits it"`
 }
 
 // ScreenshotOut is the text block returned next to the image.
@@ -845,14 +845,16 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	if zoomScale < 1 {
 		return nil, ScreenshotOut{}, fmt.Errorf("cursor_zoom_scale=%d must be at least 1", zoomScale)
 	}
-	inset := "br"
+	// "separate" is the default because a pasted box covers whatever was in that
+	// corner, and no corner is safe in every application.
+	inset := "separate"
 	if in.CursorInset != nil {
 		inset = *in.CursorInset
 	}
 	switch inset {
-	case "br", "bl", "tr", "tl", "none":
+	case "separate", "br", "bl", "tr", "tl", "none":
 	default:
-		return nil, ScreenshotOut{}, fmt.Errorf("cursor_inset=%q; use \"br\", \"bl\", \"tr\", \"tl\" or \"none\"", inset)
+		return nil, ScreenshotOut{}, fmt.Errorf("cursor_inset=%q; use \"separate\", \"br\", \"bl\", \"tr\", \"tl\" or \"none\"", inset)
 	}
 
 	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
@@ -873,6 +875,14 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, shot.Image); err != nil {
 		return nil, ScreenshotOut{}, fmt.Errorf("encoding the screenshot as PNG: %w", err)
+	}
+	// The zoom travels as its own image block. A client that renders only the first
+	// image loses the magnifier, not the screenshot — which is the right failure.
+	var zoomBuf bytes.Buffer
+	if shot.Zoom != nil {
+		if err := png.Encode(&zoomBuf, shot.Zoom); err != nil {
+			return nil, ScreenshotOut{}, fmt.Errorf("encoding the zoom as PNG: %w", err)
+		}
 	}
 
 	s.rememberPlan(shot.Plan)
@@ -954,8 +964,8 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		if out.Cursor.Captured {
 			summary += " · 位置正好在屏幕中心，像是被应用捕获了（这是推断，没有移动过指针去验证）"
 		}
-		if in.CursorZoom == nil || *in.CursorZoom > 0 {
-			summary += " · 右下角是光标周围的放大图"
+		if shot.Zoom != nil {
+			summary += " · 第 2 张图是光标周围的放大图（不影响第 1 张的完整画面）"
 		}
 	}
 	summary += "\n注意：本图在你那边可能被客户端再次缩放显示。坐标一律按上面「本图」的像素算，" +
@@ -969,12 +979,14 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	if out.Warning != "" {
 		summary += "\nWARNING: " + out.Warning
 	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.ImageContent{MIMEType: "image/png", Data: buf.Bytes()},
-			&mcp.TextContent{Text: summary},
-		},
-	}, out, nil
+	content := []mcp.Content{
+		&mcp.ImageContent{MIMEType: "image/png", Data: buf.Bytes()},
+	}
+	if zoomBuf.Len() > 0 {
+		content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: zoomBuf.Bytes()})
+	}
+	content = append(content, &mcp.TextContent{Text: summary})
+	return &mcp.CallToolResult{Content: content}, out, nil
 }
 
 // rememberPlan caches a plan for later coordinate conversion.
@@ -1260,9 +1272,9 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 			"mouse_down", "mouse_up",
 			"type_text", "press_key", "key_down", "key_up", "keys_held",
 			"alt_tab", "script_run", "script_status", "script_abort",
-			"emergency_status", "emergency_resume", "capabilities",
+			"emergency_status", "emergency_resume", "capabilities", "unexpected_inputs",
 		},
-		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities"},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs"},
 		Limits: LimitsCaps{
 			CapturesUAC:            false,
 			CapturesFullscreenApps: "gdi-fallback",
@@ -1273,7 +1285,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
 			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

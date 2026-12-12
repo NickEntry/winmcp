@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,15 @@ func TestMCPEndToEnd(t *testing.T) {
 	}
 	if len(list.Tools) != len(want) {
 		t.Errorf("registered %d tools, want %d", len(list.Tools), len(want))
+	}
+	// The other direction: every registered tool must appear in `want`. Without this,
+	// adding a tool and forgetting to list it here passed — which is exactly how
+	// unexpected_inputs ended up registered but missing from capabilities' own tool
+	// list, where a model reads it.
+	for _, tool := range list.Tools {
+		if !slices.Contains(want, tool.Name) {
+			t.Errorf("tool %q is registered but not listed in this test's expectation", tool.Name)
+		}
 	}
 
 	// ---- capabilities ----

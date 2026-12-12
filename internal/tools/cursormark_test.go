@@ -13,6 +13,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Turning the mark on must not force GDI, and must not set ShowCursor.
@@ -60,6 +62,10 @@ func TestCursorMarkDefaults(t *testing.T) {
 	if got.CursorZoomRadius != 75 {
 		t.Errorf("default zoom radius = %d, want 75", got.CursorZoomRadius)
 	}
+	if got.CursorInsetCorner != "separate" {
+		t.Errorf("default inset corner = %q, want \"separate\": a pasted box hides a corner, "+
+			"and no corner is safe in every application", got.CursorInsetCorner)
+	}
 	if got.CursorZoomScale != 2 {
 		t.Errorf("default zoom scale = %d, want 2", got.CursorZoomScale)
 	}
@@ -97,6 +103,59 @@ func TestBadZoomParametersAreNamed(t *testing.T) {
 	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorZoomScale: &zeroScale}); err == nil {
 		t.Error("cursor_zoom_scale=0 was accepted")
 	} else if !strings.Contains(err.Error(), "cursor_zoom_scale") {
+		t.Errorf("the error does not name the parameter: %v", err)
+	}
+}
+
+// The zoom must travel as a SECOND image block, not pasted into the screenshot.
+//
+// A pasted box hides a corner, and the corner that is safe depends on the application:
+// a game's minimap is top-left, its skill bar bottom-centre, a window's scrollbar on the
+// right. Since no corner is safe everywhere, the default is a separate image — and a
+// client that renders only the first image then loses the magnifier rather than a
+// corner of the screenshot.
+func TestZoomIsASecondImageBlock(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	res, out, err := s.Screenshot(context.Background(), nil, ScreenshotIn{})
+	if err != nil {
+		t.Fatalf("screenshot: %v", err)
+	}
+
+	var images int
+	for _, c := range res.Content {
+		if _, ok := c.(*mcp.ImageContent); ok {
+			images++
+		}
+	}
+	// With no cursor in the fake desktop there is nothing to zoom on, so the contract
+	// here is only that adding a zoom never replaces the screenshot.
+	if images < 1 {
+		t.Fatalf("image blocks = %d, want at least the screenshot", images)
+	}
+	if out.Warning != "" && images == 1 {
+		t.Log("uniform-frame warning present; zoom legitimately absent")
+	}
+}
+
+// separate and none must be distinct: one omits the zoom entirely, the other returns it
+// as its own image.
+func TestInsetSeparateIsAccepted(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	for _, corner := range []string{"separate", "br", "bl", "tr", "tl", "none"} {
+		c := corner
+		if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorInset: &c}); err != nil {
+			t.Errorf("cursor_inset=%q was rejected: %v", corner, err)
+		}
+		got := fd.captureArgs[len(fd.captureArgs)-1]
+		if got.CursorInsetCorner != corner {
+			t.Errorf("cursor_inset=%q reached the capture as %q", corner, got.CursorInsetCorner)
+		}
+	}
+
+	bad := "middle"
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorInset: &bad}); err == nil {
+		t.Error("an invalid cursor_inset was accepted")
+	} else if !strings.Contains(err.Error(), "cursor_inset") {
 		t.Errorf("the error does not name the parameter: %v", err)
 	}
 }

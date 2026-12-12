@@ -51,14 +51,15 @@ type fakeDesktop struct {
 
 // captureArg is what a Capture call was asked for.
 type captureArg struct {
-	Index            int
-	MaxEdge          int
-	Backend          string
-	ShowCursor       bool
-	Grid             bool
-	CursorMark       bool
-	CursorZoomRadius int
-	CursorZoomScale  int
+	Index             int
+	MaxEdge           int
+	Backend           string
+	ShowCursor        bool
+	Grid              bool
+	CursorMark        bool
+	CursorZoomRadius  int
+	CursorZoomScale   int
+	CursorInsetCorner string
 }
 
 func (f *fakeDesktop) Monitors(context.Context) ([]platform.Monitor, error) {
@@ -77,6 +78,7 @@ func (f *fakeDesktop) Capture(_ context.Context, req platform.CaptureRequest) (*
 	f.captureArgs = append(f.captureArgs, captureArg{
 		Index: index, MaxEdge: maxEdge, Backend: backend, ShowCursor: showCursor, Grid: req.Grid,
 		CursorMark: req.CursorMark, CursorZoomRadius: req.CursorZoomRadius, CursorZoomScale: req.CursorZoomScale,
+		CursorInsetCorner: req.CursorInsetCorner,
 	})
 	if f.captureErr != nil {
 		return nil, f.captureErr
@@ -930,6 +932,9 @@ func callByName(t *testing.T, s *Server, name string) error {
 		return err
 	case "capabilities":
 		_, _, err := s.Capabilities(ctx, nil, CapabilitiesIn{})
+		return err
+	case "unexpected_inputs":
+		_, _, err := s.UnexpectedInputs(ctx, nil, UnexpectedInputsIn{})
 		return err
 	}
 	t.Fatalf("unknown tool %q", name)

@@ -153,6 +153,55 @@ func drawCrosshair(dst *image.NRGBA, x, y int, col color.NRGBA) {
 	setPixel(dst, x, y+1, col)
 }
 
+// ZoomCrop returns the magnified view of the area around the pointer as its OWN
+// image, instead of pasting it over the screenshot.
+//
+// The inset existed because one picture is easier to deliver than two. That trade turned
+// out wrong: a 300px box in a corner hides whatever was in that corner, and the corner
+// that is safest varies by application, so no default is safe. A separate image cannot
+// cover anything, and a client that will not show a second image loses only the zoom,
+// not the screenshot.
+func ZoomCrop(src image.Image, cx, cy, radius, scale int) *image.NRGBA {
+	if radius <= 0 || scale <= 0 {
+		return image.NewNRGBA(image.Rect(0, 0, 0, 0))
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+
+	x0 := cx - radius
+	if x0 < 0 {
+		x0 = 0
+	}
+	y0 := cy - radius
+	if y0 < 0 {
+		y0 = 0
+	}
+	x1 := cx + radius
+	if x1 > sw {
+		x1 = sw
+	}
+	y1 := cy + radius
+	if y1 > sh {
+		y1 = sh
+	}
+	cw, ch := x1-x0, y1-y0
+	if cw <= 0 || ch <= 0 {
+		return image.NewNRGBA(image.Rect(0, 0, 0, 0))
+	}
+
+	dst := image.NewNRGBA(image.Rect(0, 0, cw*scale, ch*scale))
+	// NearestNeighbour, not CatmullRom: this is a magnifier, and the reader wants to see
+	// the actual pixels under the pointer. Smoothing would invent detail that is not
+	// there, which is the opposite of what the zoom is for.
+	xdraw.NearestNeighbor.Scale(dst, dst.Bounds(), src, image.Rect(x0, y0, x1, y1), xdraw.Src, nil)
+
+	// A crosshair marks the exact point inside the crop, so the centre of the zoom is
+	// not something the reader has to infer from the box's edges.
+	icx, icy := (cx-x0)*scale, (cy-y0)*scale
+	drawCrosshair(dst, icx, icy, markCore)
+	return dst
+}
+
 // drawInset pastes a magnified crop of src, centred on the pointer, into the
 // bottom-right corner.
 //

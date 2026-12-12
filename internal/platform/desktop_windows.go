@@ -331,6 +331,7 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 	// plan derived from the image actually being returned. Doing it earlier meant
 	// converting with a plan that did not exist yet.
 	var cursor *Cursor
+	var zoomImg image.Image
 	if cursorMark {
 		if cur, cerr := d.Cursor(ctx); cerr == nil {
 			cursor = &cur
@@ -340,13 +341,23 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 			if zoomScale > 0 {
 				zoom = zoomScale
 			}
+			// "separate" means the zoom becomes its own image rather than a box pasted
+			// over a corner of the screenshot. A pasted box hides whatever was in that
+			// corner, and no corner is safe in every application.
+			markCorner := insetCorner
+			if insetCorner == "separate" {
+				markCorner = "none"
+				if zoomRadius > 0 && zoom > 0 {
+					zoomImg = ZoomCrop(out, mx, my, zoomRadius, zoom)
+				}
+			}
 			out = DrawCursorMark(out, CursorMark{
 				X:           mx,
 				Y:           my,
 				Visible:     cur.Visible,
 				ZoomRadius:  zoomRadius,
 				ZoomScale:   zoom,
-				InsetCorner: insetCorner,
+				InsetCorner: markCorner,
 			})
 		}
 	}
@@ -366,6 +377,7 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		CapturedAt:   time.Now().Format(time.RFC3339),
 		Plan:         plan,
 		Cursor:       cursor,
+		Zoom:         zoomImg,
 	}, nil
 }
 

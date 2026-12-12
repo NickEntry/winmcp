@@ -90,7 +90,8 @@ type CaptureRequest struct {
 	CursorZoomRadius int
 	// CursorZoomScale multiplies the inset. Defaults to 2 when the radius is set.
 	CursorZoomScale int
-	// CursorInsetCorner places the inset: "br", "bl", "tr", "tl" or "none".
+	// CursorInsetCorner places the inset: "br", "bl", "tr", "tl", "none", or
+	// "separate" to return the zoom as its own image instead of pasting it.
 	CursorInsetCorner string
 }
 
@@ -123,6 +124,9 @@ type Shot struct {
 	// requested. It is reported separately so a caller gets the exact numbers even
 	// when the picture is hard to read.
 	Cursor *Cursor
+	// Zoom is the magnified view around the pointer, when the caller asked for it as a
+	// separate image. Nil otherwise.
+	Zoom image.Image
 }
 
 // MouseButton names a button.

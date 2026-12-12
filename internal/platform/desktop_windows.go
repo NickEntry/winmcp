@@ -187,13 +187,13 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	emptySince := d.dxgiEmptyAt[index]
 	d.mu.Unlock()
 	if shouldSkipDXGI(want, emptySince, time.Now()) {
-		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid); gerr == nil && !s.Uniform {
+		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner); gerr == nil && !s.Uniform {
 			s.Note = "dxgi was returning empty frames on this monitor (a fullscreen application); using gdi"
 			return s, nil
 		}
 	}
 
-	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid)
+	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	// the normal outcome, so the fallback runs before the caller ever sees it.
 	// Remember it per monitor so the next call does not pay for the blank attempt
 	// again; a frame with content clears the memory.
-	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid)
+	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner)
 	if ferr != nil {
 		// The duplication frame stands; its warning already says the capture may be
 		// empty, and the fallback failure is worth reporting alongside it.
@@ -236,7 +236,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 }
 
 // captureOnce performs one capture with one backend.
-func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool) (*Shot, error) {
+func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool, cursorMark bool, zoomRadius, zoomScale int, insetCorner string) (*Shot, error) {
 	// The capture is always taken at the monitor's native pixel size, and the
 	// downscale happens in Go afterwards.
 	//
@@ -321,6 +321,36 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		return nil, err
 	}
 
+	// The cursor mark goes last, on top of the grid, and it does not influence which
+	// backend ran: the position comes from GetCursorPos and the drawing happens here.
+	// That is the whole reason it exists — asking the capture for the cursor would
+	// force GDI, which is the backend that cannot see a hardware-accelerated fullscreen
+	// game, and the picture is worth more than the arrow.
+	//
+	// It is drawn after the plan is built so the screen-to-image conversion uses the
+	// plan derived from the image actually being returned. Doing it earlier meant
+	// converting with a plan that did not exist yet.
+	var cursor *Cursor
+	if cursorMark {
+		if cur, cerr := d.Cursor(ctx); cerr == nil {
+			cursor = &cur
+			mfx, mfy := plan.ScreenToModel(cur.X, cur.Y)
+			mx, my := int(mfx+0.5), int(mfy+0.5)
+			zoom := 2
+			if zoomScale > 0 {
+				zoom = zoomScale
+			}
+			out = DrawCursorMark(out, CursorMark{
+				X:           mx,
+				Y:           my,
+				Visible:     cur.Visible,
+				ZoomRadius:  zoomRadius,
+				ZoomScale:   zoom,
+				InsetCorner: insetCorner,
+			})
+		}
+	}
+
 	return &Shot{
 		Image:        out,
 		Width:        out.Bounds().Dx(),
@@ -335,6 +365,7 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		Uniform:      uniform,
 		CapturedAt:   time.Now().Format(time.RFC3339),
 		Plan:         plan,
+		Cursor:       cursor,
 	}, nil
 }
 
@@ -413,7 +444,21 @@ func (d *desktop) Cursor(context.Context) (Cursor, error) {
 	if err != nil {
 		return Cursor{}, err
 	}
-	return Cursor{X: x, Y: y}, nil
+	c := Cursor{X: x, Y: y}
+	// CURSORINFO is a read. It answers two questions the position alone cannot: is the
+	// cursor showing, and has the system suppressed it. Both matter for interpreting a
+	// screenshot, and neither can be answered by looking at the pixels — a capture
+	// never contains the pointer unless it was forced through GDI.
+	if vis, sup, ok := cursorState(); ok {
+		c.Visible = vis
+		c.Suppressed = sup
+	} else {
+		// No answer from the system: assume showing, which is the common case, rather
+		// than claiming the pointer is hidden and sending a reader hunting for it.
+		c.Visible = true
+	}
+	c.Captured = looksCaptured(x, y)
+	return c, nil
 }
 
 // absolute converts a virtual-screen point to SendInput's 0..65535 space.

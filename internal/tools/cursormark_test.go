@@ -1,0 +1,102 @@
+package tools
+
+// The pointer mark must be free.
+//
+// The whole reason cursor_mark exists is that the alternative — asking the capture to
+// draw the real cursor — forces GDI, and GDI cannot see a hardware-accelerated
+// fullscreen game. So the one property that must never regress is that turning the mark
+// on does not change which backend runs. A future change that "helpfully" sets
+// ShowCursor when the mark is requested would make screenshots of a fullscreen game
+// come back black, and this is the test that would catch it.
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+// Turning the mark on must not force GDI, and must not set ShowCursor.
+func TestCursorMarkDoesNotChangeTheBackend(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	ctx := context.Background()
+
+	// Baseline: no mark.
+	on := false
+	if _, _, err := s.Screenshot(ctx, nil, ScreenshotIn{CursorMark: &on}); err != nil {
+		t.Fatalf("screenshot without the mark: %v", err)
+	}
+	off := fd.captureArgs[len(fd.captureArgs)-1]
+
+	// With the mark.
+	yes := true
+	if _, _, err := s.Screenshot(ctx, nil, ScreenshotIn{CursorMark: &yes}); err != nil {
+		t.Fatalf("screenshot with the mark: %v", err)
+	}
+	with := fd.captureArgs[len(fd.captureArgs)-1]
+
+	if with.Backend != off.Backend {
+		t.Errorf("the mark changed the capture backend: %q then %q. "+
+			"The mark is drawn on top precisely so it does not have to", off.Backend, with.Backend)
+	}
+	if with.ShowCursor {
+		t.Error("the mark set ShowCursor, which forces gdi and loses fullscreen games")
+	}
+	if !with.CursorMark {
+		t.Error("cursor_mark was requested but not passed to the capture")
+	}
+}
+
+// The mark defaults to on, and the zoom defaults to a radius that shows the pointer and
+// its surroundings without covering much of the picture.
+func TestCursorMarkDefaults(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{}); err != nil {
+		t.Fatalf("screenshot: %v", err)
+	}
+	got := fd.captureArgs[len(fd.captureArgs)-1]
+	if !got.CursorMark {
+		t.Error("cursor_mark is off by default; a caller has to know to ask for it")
+	}
+	if got.CursorZoomRadius != 75 {
+		t.Errorf("default zoom radius = %d, want 75", got.CursorZoomRadius)
+	}
+	if got.CursorZoomScale != 2 {
+		t.Errorf("default zoom scale = %d, want 2", got.CursorZoomScale)
+	}
+}
+
+// zoom 0 must disable the inset without disabling the crosshair: they answer different
+// questions and a caller may want only the position.
+func TestCursorZoomZeroKeepsTheCrosshair(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+	zero := 0
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorZoom: &zero}); err != nil {
+		t.Fatalf("screenshot: %v", err)
+	}
+	got := fd.captureArgs[len(fd.captureArgs)-1]
+	if !got.CursorMark {
+		t.Error("cursor_zoom=0 turned off the crosshair as well as the inset")
+	}
+	if got.CursorZoomRadius != 0 {
+		t.Errorf("zoom radius = %d, want 0", got.CursorZoomRadius)
+	}
+}
+
+// A negative radius or a scale below 1 must be refused with a message that says what to
+// pass instead, not silently clamped.
+func TestBadZoomParametersAreNamed(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	neg := -5
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorZoom: &neg}); err == nil {
+		t.Error("a negative cursor_zoom was accepted")
+	} else if !strings.Contains(err.Error(), "cursor_zoom") {
+		t.Errorf("the error does not name the parameter: %v", err)
+	}
+
+	zeroScale := 0
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{CursorZoomScale: &zeroScale}); err == nil {
+		t.Error("cursor_zoom_scale=0 was accepted")
+	} else if !strings.Contains(err.Error(), "cursor_zoom_scale") {
+		t.Errorf("the error does not name the parameter: %v", err)
+	}
+}

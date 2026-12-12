@@ -44,6 +44,9 @@ var (
 	// input". It is a read: nothing is installed, nothing is per-process, and it
 	// appears in no hook list. See internal/watch.
 	procGetLastInputInfo = user32.NewProc("GetLastInputInfo")
+	// GetCursorInfo reports whether the cursor is showing and whether the system has
+	// suppressed it. A read: nothing installed, nothing injected.
+	procGetCursorInfo = user32.NewProc("GetCursorInfo")
 	// GetTickCount comes from kernel32, and is the clock SendInput's effects are
 	// stamped with, so a send can be bracketed and attributed.
 	procGetTickCount = kernel32.NewProc("GetTickCount")
@@ -90,6 +93,7 @@ var requiredProcs = []struct {
 	{"user32.dll", "GetWindowThreadProcessId", procGetWindowThreadPID},
 	{"user32.dll", "MapVirtualKeyW", procMapVirtualKeyW},
 	{"user32.dll", "GetLastInputInfo", procGetLastInputInfo},
+	{"user32.dll", "GetCursorInfo", procGetCursorInfo},
 	{"kernel32.dll", "GetTickCount", procGetTickCount},
 }
 

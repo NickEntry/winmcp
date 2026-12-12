@@ -190,12 +190,16 @@ func (s *Server) Register(srv *mcp.Server) {
 - monitor_index：显示器序号，先调 list_monitors 看；省略=主屏。
 - downscale：返回图的最长边像素，默认 1280，0=原生分辨率。视觉模型在 1280 附近最准也最省。
 - backend："auto"（默认）| "dxgi" | "gdi"。auto 先试 DXGI，拿到空帧自动改用 GDI。
-- show_cursor：把光标画进图里（强制走 gdi）。截图默认不含光标，要确认指针到底在哪只能用这个。
+- cursor_mark：**默认 true**，在指针位置画一个十字标记，并在右下角贴一块放大图。走的是「单独读光标坐标 + 在图上画」，**不会把后端切成 gdi**，所以全屏游戏仍然用 dxgi 抓。要干净的原图就传 false。
+- cursor_zoom：放大图的半径，单位是**原图像素**（缩放之前）。默认 75。0 关掉放大图。
+- cursor_zoom_scale：放大倍数，默认 2。小按钮、小字用 3~4。
+- show_cursor：把真正的光标位图画进图里。**这个会强制走 gdi**，全屏游戏可能因此抓不到画面——能用 cursor_mark 就别用它。
 - grid：叠加带数字的坐标网格。准备点击时强烈建议打开，线旁的数字就是像素坐标。
 
 返回：
 1. 一个 image/png 内容块。
 2. 一行文字摘要：本图 WxH（坐标系就是它）· 屏幕 WxH 物理像素 · scale · 后端 · 显示器。
+3. 光标信息：screen_x/y（物理像素，给 coord_space="screen" 用）与 model_x/y（本图坐标，默认就是它），外加 visible / suppressed / captured_hint 三个判断。
 3. 可能还有一行后端说明，或一条 WARNING（说明这一帧可能没有内容）。
 
 必读的坑：
@@ -733,8 +737,19 @@ type ScreenshotIn struct {
 	MonitorIndex *int   `json:"monitor_index,omitempty" jsonschema:"which display to capture, from list_monitors; omit for the primary"`
 	Downscale    *int   `json:"downscale,omitempty" jsonschema:"longest edge of the returned image in pixels; omit for 1280, which is where vision models are most accurate; 0 keeps native size"`
 	Backend      string `json:"backend,omitempty" jsonschema:"capture route: \"auto\" (default), \"dxgi\" (Desktop Duplication) or \"gdi\" (BitBlt); auto falls back to gdi when duplication is unavailable"`
-	ShowCursor   bool   `json:"show_cursor,omitempty" jsonschema:"draw the pointer into the image; forces gdi. Use it to check where the pointer really is, since a capture without it never contains the cursor even when it sits on screen"`
+	ShowCursor   bool   `json:"show_cursor,omitempty" jsonschema:"draw the real pointer bitmap into the image; forces gdi. Prefer cursor_mark, which draws a crosshair without changing the capture backend"`
 	Grid         bool   `json:"grid,omitempty" jsonschema:"overlay a labelled coordinate grid at a readable spacing. Use it when you are about to click something: the label on a line is that pixel coordinate, whatever size your client renders the picture at"`
+	// CursorMark is the cheap, backend-neutral way to see the pointer. It is a
+	// pointer, not a default: turning it on costs nothing but a little drawing, and
+	// it answers the question that costs the most debugging time.
+	CursorMark *bool `json:"cursor_mark,omitempty" jsonschema:"draw a crosshair at the pointer's position, plus a magnified inset around it. DEFAULT true. Unlike show_cursor this does NOT force gdi, so a fullscreen game is still captured through dxgi. Set false for a clean picture"`
+	// CursorZoom is the magnifier radius in SOURCE pixels, before any downscale.
+	CursorZoom *int `json:"cursor_zoom,omitempty" jsonschema:"half-size of the magnified inset around the pointer, in source pixels; omit for 75, 0 to disable. 75 shows the pointer and what it is on; larger covers more of the picture"`
+	// CursorZoomScale multiplies the inset.
+	CursorZoomScale *int `json:"cursor_zoom_scale,omitempty" jsonschema:"how much the inset magnifies; omit for 2. 1 means no magnification, 3 or 4 for very small UI"`
+	// CursorInset places the magnified inset. A caller's choice because what it covers
+	// is application-specific.
+	CursorInset *string `json:"cursor_inset,omitempty" jsonschema:"where to put the magnified inset: \"br\" (default), \"bl\", \"tr\", \"tl\" or \"none\". Pick the corner that covers the least of what you need to see"`
 }
 
 // ScreenshotOut is the text block returned next to the image.
@@ -758,6 +773,31 @@ type ScreenshotOut struct {
 	CoordSpace string `json:"coord_space"`
 	// Warning is set when the frame looked like a failed capture.
 	Warning string `json:"warning,omitempty"`
+	// Cursor is where the pointer was, in both coordinate spaces, plus what the
+	// system says about it. Present whenever a mark was drawn.
+	Cursor *CursorOut `json:"cursor,omitempty"`
+}
+
+// CursorOut is the pointer as the screenshot saw it.
+type CursorOut struct {
+	// ScreenX, ScreenY are physical screen pixels: what mouse tools take with
+	// coord_space="screen".
+	ScreenX int `json:"screen_x"`
+	ScreenY int `json:"screen_y"`
+	// ModelX, ModelY are the same point on THIS image, which is what mouse tools
+	// take by default.
+	ModelX int `json:"model_x"`
+	ModelY int `json:"model_y"`
+	// Visible is whether the system reports the cursor as showing. false with a mark
+	// on screen means the application hid the pointer and is drawing its own.
+	Visible bool `json:"visible"`
+	// Suppressed is the system withholding the pointer entirely (a touch session, a
+	// desktop with no pointer). Different from hidden by the application.
+	Suppressed bool `json:"suppressed,omitempty"`
+	// Captured is a hint, not a fact: the pointer sits exactly on a monitor's centre,
+	// which is where an application that took the pointer pins it. Nothing was moved
+	// to test it — a screenshot must not change what it is photographing.
+	Captured bool `json:"captured_hint,omitempty"`
 }
 
 // Screenshot captures a display and returns it as an image content block.
@@ -784,12 +824,47 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		return nil, ScreenshotOut{}, fmt.Errorf("downscale=%d is negative; pass 0 for native size or a positive longest edge", maxEdge)
 	}
 
+	// cursor_mark defaults to true. It costs a little drawing and answers the
+	// question that eats the most debugging time — "is the pointer where I think it
+	// is" — without forcing GDI the way show_cursor does.
+	mark := true
+	if in.CursorMark != nil {
+		mark = *in.CursorMark
+	}
+	zoom := 75
+	if in.CursorZoom != nil {
+		zoom = *in.CursorZoom
+	}
+	zoomScale := 2
+	if in.CursorZoomScale != nil {
+		zoomScale = *in.CursorZoomScale
+	}
+	if zoom < 0 {
+		return nil, ScreenshotOut{}, fmt.Errorf("cursor_zoom=%d is negative; pass 0 to disable the inset or a positive radius", zoom)
+	}
+	if zoomScale < 1 {
+		return nil, ScreenshotOut{}, fmt.Errorf("cursor_zoom_scale=%d must be at least 1", zoomScale)
+	}
+	inset := "br"
+	if in.CursorInset != nil {
+		inset = *in.CursorInset
+	}
+	switch inset {
+	case "br", "bl", "tr", "tl", "none":
+	default:
+		return nil, ScreenshotOut{}, fmt.Errorf("cursor_inset=%q; use \"br\", \"bl\", \"tr\", \"tl\" or \"none\"", inset)
+	}
+
 	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
-		MonitorIndex: idx,
-		MaxEdge:      maxEdge,
-		Backend:      backend,
-		ShowCursor:   in.ShowCursor,
-		Grid:         in.Grid,
+		MonitorIndex:      idx,
+		MaxEdge:           maxEdge,
+		Backend:           backend,
+		ShowCursor:        in.ShowCursor,
+		Grid:              in.Grid,
+		CursorMark:        mark,
+		CursorZoomRadius:  zoom,
+		CursorZoomScale:   zoomScale,
+		CursorInsetCorner: inset,
 	})
 	if err != nil {
 		return nil, ScreenshotOut{}, err
@@ -818,6 +893,18 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		ScreenHeight: shot.Bounds[3],
 		CapturedAt:   shot.CapturedAt,
 		CoordSpace:   fmt.Sprintf("model pixels on this %dx%d image; mouse tools take them as-is", shot.Width, shot.Height),
+	}
+	if shot.Cursor != nil {
+		mx, my := shot.Plan.ScreenToModel(shot.Cursor.X, shot.Cursor.Y)
+		out.Cursor = &CursorOut{
+			ScreenX:    shot.Cursor.X,
+			ScreenY:    shot.Cursor.Y,
+			ModelX:     int(mx + 0.5),
+			ModelY:     int(my + 0.5),
+			Visible:    shot.Cursor.Visible,
+			Suppressed: shot.Cursor.Suppressed,
+			Captured:   shot.Cursor.Captured,
+		}
 	}
 	if shot.Uniform {
 		out.Warning = "every pixel in this frame is identical. With backend=auto both capture paths were already tried " +
@@ -854,6 +941,22 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	}
 	if in.Grid {
 		summary += " · 已叠加坐标网格"
+	}
+	if out.Cursor != nil {
+		summary += fmt.Sprintf("\n光标 屏幕(%d,%d) · 本图(%d,%d)",
+			out.Cursor.ScreenX, out.Cursor.ScreenY, out.Cursor.ModelX, out.Cursor.ModelY)
+		if !out.Cursor.Visible {
+			summary += " · 系统报告光标已隐藏（应用可能自己画了准星）"
+		}
+		if out.Cursor.Suppressed {
+			summary += " · 系统抑制了光标（触控会话或无指针桌面）"
+		}
+		if out.Cursor.Captured {
+			summary += " · 位置正好在屏幕中心，像是被应用捕获了（这是推断，没有移动过指针去验证）"
+		}
+		if in.CursorZoom == nil || *in.CursorZoom > 0 {
+			summary += " · 右下角是光标周围的放大图"
+		}
 	}
 	summary += "\n注意：本图在你那边可能被客户端再次缩放显示。坐标一律按上面「本图」的像素算，" +
 		"不要按你看到的显示尺寸估。要确凿的数字就用 grid=true，线旁的数字就是像素坐标。"

@@ -81,6 +81,17 @@ type CaptureRequest struct {
 	// Grid overlays a labelled coordinate grid, so coordinates can be read off the
 	// image instead of estimated.
 	Grid bool
+	// CursorMark draws a crosshair at the pointer's position. It does NOT force GDI:
+	// the position is read separately and the mark is drawn on top, so the capture
+	// keeps whichever backend it would have used anyway.
+	CursorMark bool
+	// CursorZoomRadius is the half-size, in source pixels, of a magnified inset
+	// centred on the pointer. 0 disables it.
+	CursorZoomRadius int
+	// CursorZoomScale multiplies the inset. Defaults to 2 when the radius is set.
+	CursorZoomScale int
+	// CursorInsetCorner places the inset: "br", "bl", "tr", "tl" or "none".
+	CursorInsetCorner string
 }
 
 // Shot is one captured frame.
@@ -108,6 +119,10 @@ type Shot struct {
 	// Plan is the coordinate mapping this image establishes: model pixels in,
 	// physical screen pixels out.
 	Plan coord.Plan
+	// Cursor is the pointer as it was when the mark was drawn, nil when no mark was
+	// requested. It is reported separately so a caller gets the exact numbers even
+	// when the picture is hard to read.
+	Cursor *Cursor
 }
 
 // MouseButton names a button.
@@ -120,8 +135,25 @@ const (
 )
 
 // Cursor is the pointer's position on the virtual screen.
+// Cursor is the pointer's position and what the system says about it.
 type Cursor struct {
 	X, Y int
+	// Visible is whether CURSORINFO reports the cursor as showing. A game that hides
+	// the system pointer and draws its own crosshair is indistinguishable from a
+	// capture that lost the cursor, unless this is reported.
+	Visible bool
+	// Suppressed is CURSOR_SUPPRESSED: the pointer is not merely hidden by the
+	// application but withheld by the system (a touch session, or a desktop that has
+	// no pointer at all). It is separate from Visible because the two mean different
+	// things to a reader trying to work out why they cannot see it.
+	Suppressed bool
+	// Captured is a best-effort inference that an application has taken the pointer.
+	//
+	// It is inferred from position alone — the pointer sitting exactly on the centre
+	// of its monitor, which is where a captured pointer is pinned — and is therefore
+	// a hint, never a fact. Nothing is sent to test it: a probe would move the pointer,
+	// and a screenshot must not change what it is photographing.
+	Captured bool
 }
 
 // Desktop is the OS surface the tools drive.

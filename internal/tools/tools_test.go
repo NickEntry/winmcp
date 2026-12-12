@@ -51,11 +51,14 @@ type fakeDesktop struct {
 
 // captureArg is what a Capture call was asked for.
 type captureArg struct {
-	Index      int
-	MaxEdge    int
-	Backend    string
-	ShowCursor bool
-	Grid       bool
+	Index            int
+	MaxEdge          int
+	Backend          string
+	ShowCursor       bool
+	Grid             bool
+	CursorMark       bool
+	CursorZoomRadius int
+	CursorZoomScale  int
 }
 
 func (f *fakeDesktop) Monitors(context.Context) ([]platform.Monitor, error) {
@@ -71,7 +74,10 @@ func (f *fakeDesktop) Capture(_ context.Context, req platform.CaptureRequest) (*
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads = append(f.reads, fmt.Sprintf("capture(%d,%d,%s)", index, maxEdge, backend))
-	f.captureArgs = append(f.captureArgs, captureArg{Index: index, MaxEdge: maxEdge, Backend: backend, ShowCursor: showCursor, Grid: req.Grid})
+	f.captureArgs = append(f.captureArgs, captureArg{
+		Index: index, MaxEdge: maxEdge, Backend: backend, ShowCursor: showCursor, Grid: req.Grid,
+		CursorMark: req.CursorMark, CursorZoomRadius: req.CursorZoomRadius, CursorZoomScale: req.CursorZoomScale,
+	})
 	if f.captureErr != nil {
 		return nil, f.captureErr
 	}

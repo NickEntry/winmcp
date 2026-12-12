@@ -145,9 +145,10 @@ func (s *Server) ScreenshotWindow(ctx context.Context, _ *mcp.CallToolRequest, i
 		Note:         shot.Note,
 	}
 	if shot.Uniform {
-		out.Warning = "every pixel is identical, so this capture produced nothing. A hardware-accelerated " +
-			"fullscreen game renders to a swapchain PrintWindow cannot see, and a cloaked window has no " +
-			"pixels — use screenshot on the display for those. Do not click based on this image."
+		out.Warning = "every pixel is identical, so this capture produced nothing. The likely causes: " +
+			"the application is in EXCLUSIVE fullscreen and renders to a swapchain PrintWindow cannot see, " +
+			"or the window is cloaked (a background UWP app, another virtual desktop). A game in windowed " +
+			"or borderless mode captures fine. Use screenshot on the display instead. Do not click based on this image."
 	}
 
 	summary := fmt.Sprintf("%s · 本图 %dx%d · 窗口在屏幕 (%d,%d) 起 · scale %.3f · 后端 %s",

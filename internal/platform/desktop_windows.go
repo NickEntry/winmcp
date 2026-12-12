@@ -778,13 +778,6 @@ func (d *desktop) DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, bu
 	return nil
 }
 
-func abs(n int) int {
-	if n < 0 {
-		return -n
-	}
-	return n
-}
-
 // DragRelative presses, moves by a delta, and releases.
 //
 // It exists because DragFromTo cannot work on an application that has captured the

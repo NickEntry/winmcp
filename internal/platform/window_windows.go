@@ -13,10 +13,12 @@ package platform
 // off screen or behind another one — PrintWindow asks the window to draw itself rather
 // than reading the display surface.
 //
-// It is not a replacement for display capture. A hardware-accelerated fullscreen game
-// renders to a swapchain that PrintWindow does not see, so a window capture of a game is
-// often blank where a display capture through GDI works. That is a limit of the method,
-// not a bug, and it is reported rather than guessed at.
+// It does work on a game running in windowed or borderless mode: measured on Genshin
+// Impact, a window capture returned the full frame. The limit is narrower than "games do
+// not work": an application in EXCLUSIVE fullscreen renders to a swapchain PrintWindow
+// does not see, and that is what comes back blank. The distinction matters because
+// borderless is the common setting, so the pessimistic version of this note would have
+// discouraged a call that works.
 
 import (
 	"context"
@@ -126,8 +128,9 @@ func (d *desktop) CaptureWindow(ctx context.Context, req WindowCaptureRequest) (
 		NativeHeight: b.H,
 		Backend:      BackendGDI,
 		Note: fmt.Sprintf("window capture of %q (%s). PrintWindow asks the window to draw itself, "+
-			"so this works even when it is partly covered. A hardware-accelerated fullscreen "+
-			"game renders to a swapchain PrintWindow does not see — capture the display for those.",
+			"so this works even when the window is partly covered or partly off screen. "+
+			"A game in windowed or borderless mode captures normally; only exclusive fullscreen "+
+			"renders to a swapchain PrintWindow cannot see, and that comes back blank with a warning.",
 			win.Title, win.AppName),
 		Uniform:    isUniform(out),
 		CapturedAt: time.Now().Format(time.RFC3339),

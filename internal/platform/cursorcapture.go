@@ -22,17 +22,43 @@ func looksCaptured(x, y int) bool {
 	if err != nil {
 		return false
 	}
+	// One pixel of slack, not zero.
+	//
+	// Exact equality looked right and was wrong on the first real test: on a 1920x1080
+	// screen the centre is 960,540 by division, but the game pinned the pointer at
+	// 959,539 — the last pixel of the upper-left quadrant rather than the first of the
+	// lower-right. A captured pointer sits on one of those two pixels depending on how
+	// the application computes its centre, so a single pixel either way is the honest
+	// tolerance.
+	//
+	// It stays at one because the distinction that matters is "pinned to the middle" vs
+	// "a hand left the mouse somewhere near the middle", and a person's hand does not
+	// land within a pixel of centre by accident.
 	for _, c := range mons {
-		// Exact equality, not a radius. A pointer near the centre is a hand resting
-		// there; a pointer on the exact centre pixel, repeatedly, is the system
-		// putting it back. A tolerance would turn "someone left the mouse in the
-		// middle" into "the game has captured the pointer", which is the wrong answer
-		// in the case that matters most: a desktop with a person using it.
-		if x == c[0] && y == c[1] {
+		if withinCentre(c, x, y) {
 			return true
 		}
 	}
 	return false
+}
+
+// withinCentre reports whether a point is on a monitor's centre pixel, give or take one.
+//
+// It is a separate function so the tolerance can be tested without a desktop.
+func withinCentre(c cursorCentre, x, y int) bool {
+	const slack = 1
+	return abs(x-c[0]) <= slack && abs(y-c[1]) <= slack
+}
+
+// abs is the integer absolute value. It lives here, in a file with no build tag, because
+// both the centre comparison above and the drag post-condition in desktop_windows.go need
+// it: declaring it twice compiles on Linux and fails only on the Windows build, which is
+// exactly the kind of split that wastes a round trip.
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // cursorCentre is the centre of a monitor's working area in screen coordinates.

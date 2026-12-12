@@ -129,14 +129,17 @@ func PlanFromSizes(index int, deviceName string, bounds Rect, nativeW, nativeH, 
 	}, nil
 }
 
-// WithPad returns the plan for an image that has a frame of the given size around
+// WithPad returns the plan for an image that has a frame of the given margin around
 // the monitor's own pixels.
 //
-// The frame is added after scaling, so it is measured in model pixels and does not
-// change FX/FY. Content size grows by the padding; every conversion accounts for it.
-func (p Plan) WithPad(padX, padY, padW, padH int) Plan {
+// ScaledW/ScaledH are NOT changed, and that is the whole point. They describe the
+// picture's own area — the thing FX and FY are derived from — and the margin sits
+// outside it. The first version overwrote them with the framed image's size, which made
+// FX = 1334/1920 instead of 1280/1920 and put every reported coordinate 48 pixels off
+// on a real screenshot. It was self-consistent, so a round-trip test passed; only
+// comparing against the actual screen position showed it.
+func (p Plan) WithPad(padX, padY int) Plan {
 	p.PadX, p.PadY = padX, padY
-	p.ScaledW, p.ScaledH = padW, padH
 	return p
 }
 

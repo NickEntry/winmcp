@@ -295,8 +295,20 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 	}
 
 	var out image.Image = img
-	if maxEdge > 0 {
-		out = downscale(img, maxEdge)
+	// When a frame will be added, the picture itself must be scaled to leave room for
+	// it. Scaling to maxEdge and then adding a margin produces an image LARGER than the
+	// caller asked for — 1334x790 for a 1280 request — and a client that caps image size
+	// then shrinks it again, costing the detail the scale was chosen to keep.
+	innerEdge := maxEdge
+	if withFrame && innerEdge > 0 {
+		innerEdge = maxEdge - FrameWidth - FrameHeight
+		// If the margin would leave nothing, drop it rather than produce a 1px picture.
+		if innerEdge < 64 {
+			innerEdge = 64
+		}
+	}
+	if innerEdge > 0 {
+		out = downscale(img, innerEdge)
 	}
 	// The grid is drawn AFTER the downscale, so its labels are in the coordinate space
 	// of the image that is actually being returned. Drawing it before would label a
@@ -347,7 +359,7 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		return nil, err
 	}
 	if framedPadX > 0 || framedPadY > 0 {
-		plan = plan.WithPad(framedPadX, framedPadY, out.Bounds().Dx(), out.Bounds().Dy())
+		plan = plan.WithPad(framedPadX, framedPadY)
 	}
 
 	// The cursor mark goes last, on top of the grid, and it does not influence which

@@ -27,6 +27,14 @@ import (
 	"golang.org/x/image/math/fixed"
 )
 
+// FrameWidth and FrameHeight are the total margin added to each axis. They are exported
+// so the caller can shrink the picture to leave room: a frame added on top of a picture
+// already scaled to the limit produces an image over the limit.
+const (
+	FrameWidth  = frameMargin + frameRight
+	FrameHeight = frameMargin + frameBottom
+)
+
 // Frame geometry.
 const (
 	// frameMargin is the space on the left and top, which holds the rulers.

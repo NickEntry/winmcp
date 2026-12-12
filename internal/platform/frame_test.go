@@ -177,3 +177,37 @@ func TestTileLabelIsReadable(t *testing.T) {
 		t.Error("empty tile label")
 	}
 }
+
+// A framed picture must still fit the caller's size limit.
+//
+// Scaling to the limit and then adding a margin produced a 1334x790 image for a 1280
+// request. A client that caps image size then shrinks it again, which costs exactly the
+// detail the scale was chosen to keep — so the picture has to be scaled down by the
+// margin's worth before the frame goes on.
+func TestFrameFitsTheSizeLimit(t *testing.T) {
+	const limit = 1280
+	// A 1920x1080 picture scaled to 1280 on its longest edge, as the capture does.
+	pic := frameTestImage(1280, 720)
+	framed := Frame(pic, FrameSpec{})
+
+	totalW := framed.Image.Bounds().Dx()
+	if totalW > limit+FrameWidth {
+		t.Errorf("framed width = %d, want at most %d (the limit plus the margin)",
+			totalW, limit+FrameWidth)
+	}
+
+	// What the caller must do instead: shrink the picture so picture+margin fits.
+	innerEdge := limit - FrameWidth
+	if innerEdge < 64 {
+		innerEdge = 64
+	}
+	scaled := downscale(pic, innerEdge)
+	fitted := Frame(scaled, FrameSpec{})
+	if got := fitted.Image.Bounds().Dx(); got > limit {
+		t.Errorf("picture scaled to %d then framed is %d wide, want at most %d",
+			innerEdge, got, limit)
+	}
+	if got := fitted.Image.Bounds().Dy(); got > limit {
+		t.Errorf("framed height = %d, want at most %d", got, limit)
+	}
+}

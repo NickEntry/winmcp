@@ -185,7 +185,7 @@ func TestPadRoundTrip(t *testing.T) {
 	}
 	// A 44px margin on every side.
 	const pad = 44
-	framed := base.WithPad(pad, pad, 1280+pad*2, 720+pad*2)
+	framed := base.WithPad(pad, pad)
 
 	// The monitor's top-left is at the margin, not at the frame's corner.
 	if mx, my := framed.DisplayToModel(0, 0); mx != pad || my != pad {
@@ -206,5 +206,47 @@ func TestPadRoundTrip(t *testing.T) {
 	// Clicking inside the margin must clamp to the screen edge, not fall outside it.
 	if dx, dy := framed.ModelToDisplay(0, 0); dx != 0 || dy != 0 {
 		t.Errorf("a point in the margin mapped to (%d,%d), want the screen's top-left", dx, dy)
+	}
+}
+
+// The bug this pins down shipped for one build: WithPad overwrote ScaledW/ScaledH with
+// the framed image's size, which silently changed FX and FY and put every reported
+// coordinate 48 pixels off on a real 1920x1080 screen.
+//
+// The round-trip test above passed, because both directions used the same wrong factor.
+// This one compares against the SCREEN position instead, which is the only thing that
+// cannot be self-consistently wrong.
+func TestPadDoesNotChangeTheScaleFactor(t *testing.T) {
+	// A 1920x1080 screen delivered at 1280x720 inside a 44px frame.
+	base, err := PlanFromSizes(0, `\\.\DISPLAY1`, Rect{X: 0, Y: 0, W: 1920, H: 1080}, 1920, 1080, 1280, 720)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pad = 44
+	framed := base.WithPad(pad, pad)
+
+	// The factor must be identical: the margin is outside the picture, not part of it.
+	if framed.FX != base.FX || framed.FY != base.FY {
+		t.Errorf("padding changed the scale factor: FX %.6f -> %.6f, FY %.6f -> %.6f",
+			base.FX, framed.FX, base.FY, framed.FY)
+	}
+
+	// A real screen position, converted to model space, must land where arithmetic says.
+	// 1134 screen pixels across on a 1920-wide screen shown at 1280 wide is 756 model
+	// pixels, plus the 44px margin.
+	const screenX, screenY = 1134, 588
+	mx, my := framed.ScreenToModel(screenX, screenY)
+	wantX := float64(screenX)*1280/1920 + pad
+	wantY := float64(screenY)*720/1080 + pad
+	if diff := mx - wantX; diff > 0.5 || diff < -0.5 {
+		t.Errorf("screen %d,%d -> model %.1f,%.1f, want %.1f,%.1f (off by %.1f)",
+			screenX, screenY, mx, my, wantX, wantY, diff)
+	}
+
+	// And back: the model coordinate must name the same screen pixel.
+	dx, dy := framed.ModelToDisplay(wantX, wantY)
+	if dx != screenX || dy != screenY {
+		t.Errorf("model %.1f,%.1f -> display %d,%d, want %d,%d",
+			wantX, wantY, dx, dy, screenX, screenY)
 	}
 }

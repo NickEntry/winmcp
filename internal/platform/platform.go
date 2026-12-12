@@ -96,6 +96,9 @@ type CaptureRequest struct {
 	// TileLimit splits the picture into pieces no longer than this on either edge, so
 	// a client that shrinks large images cannot destroy the detail. 0 means no split.
 	TileLimit int
+	// Frame places the picture inside a margin that carries the rulers, the pointer
+	// position and a status line, so nothing is drawn over the screen itself.
+	Frame bool
 }
 
 // Shot is one captured frame.

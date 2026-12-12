@@ -759,6 +759,9 @@ type ScreenshotIn struct {
 	Scale *string `json:"scale,omitempty" jsonschema:"fraction of native resolution: \"1\", \"1/2\" (default) or \"1/4\". 1/2 is exact — one model pixel covers exactly 2x2 screen pixels — which makes coordinates land precisely. Overrides downscale when both are given"`
 	// Tile splits the picture so a client's own downscale cannot destroy the detail.
 	Tile *bool `json:"tile,omitempty" jsonschema:"split the picture into pieces whose longest edge is under 1800, so a client that shrinks large images cannot destroy detail. Use it when you need to READ something small, not for routine looking: every piece is a separate image and costs tokens"`
+	// Frame puts the picture inside a margin that carries coordinate rulers, the
+	// pointer position and a status line, so nothing is drawn over the screen itself.
+	Frame *bool `json:"frame,omitempty" jsonschema:"place the picture inside a margin with coordinate rulers, the pointer position as guide lines, and a one-line status. Nothing is drawn over the screen itself, so no pixel of the picture is covered. Costs a bigger image, so it is off by default"`
 	// CursorInset places the magnified inset. A caller's choice because what it covers
 	// is application-specific.
 	CursorInset *string `json:"cursor_inset,omitempty" jsonschema:"where the magnified view goes: \"separate\" (default) returns it as a SECOND image block so it covers nothing; \"br\"/\"bl\"/\"tr\"/\"tl\" paste it into a corner of the screenshot; \"none\" omits it"`
@@ -902,6 +905,7 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 	if in.Tile != nil && *in.Tile {
 		tileLimit = platform.TileLimit
 	}
+	useFrame := in.Frame != nil && *in.Frame
 
 	shot, err := s.Desktop.Capture(ctx, platform.CaptureRequest{
 		MonitorIndex:      idx,
@@ -914,6 +918,7 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		CursorZoomScale:   zoomScale,
 		CursorInsetCorner: inset,
 		TileLimit:         tileLimit,
+		Frame:             useFrame,
 	})
 	if err != nil {
 		return nil, ScreenshotOut{}, err

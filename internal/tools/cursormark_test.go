@@ -159,3 +159,26 @@ func TestInsetSeparateIsAccepted(t *testing.T) {
 		t.Errorf("the error does not name the parameter: %v", err)
 	}
 }
+
+// frame must reach the capture as a request, and must not be on by default.
+//
+// It costs a bigger delivered image, which a client may shrink — so it is opt-in, and a
+// caller that did not ask for rulers should not silently pay for them.
+func TestFrameIsOptIn(t *testing.T) {
+	s, fd, _ := newTestServer(t)
+
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{}); err != nil {
+		t.Fatalf("screenshot: %v", err)
+	}
+	if got := fd.captureArgs[len(fd.captureArgs)-1]; got.Frame {
+		t.Error("frame is on by default; it should be opt-in because it enlarges the image")
+	}
+
+	yes := true
+	if _, _, err := s.Screenshot(context.Background(), nil, ScreenshotIn{Frame: &yes}); err != nil {
+		t.Fatalf("screenshot with frame: %v", err)
+	}
+	if got := fd.captureArgs[len(fd.captureArgs)-1]; !got.Frame {
+		t.Error("frame=true did not reach the capture")
+	}
+}

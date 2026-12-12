@@ -60,6 +60,7 @@ type captureArg struct {
 	CursorZoomRadius  int
 	CursorZoomScale   int
 	CursorInsetCorner string
+	Frame             bool
 }
 
 func (f *fakeDesktop) Monitors(context.Context) ([]platform.Monitor, error) {
@@ -79,6 +80,7 @@ func (f *fakeDesktop) Capture(_ context.Context, req platform.CaptureRequest) (*
 		Index: index, MaxEdge: maxEdge, Backend: backend, ShowCursor: showCursor, Grid: req.Grid,
 		CursorMark: req.CursorMark, CursorZoomRadius: req.CursorZoomRadius, CursorZoomScale: req.CursorZoomScale,
 		CursorInsetCorner: req.CursorInsetCorner,
+		Frame:             req.Frame,
 	})
 	if f.captureErr != nil {
 		return nil, f.captureErr

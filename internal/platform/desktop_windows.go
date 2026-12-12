@@ -187,13 +187,13 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	emptySince := d.dxgiEmptyAt[index]
 	d.mu.Unlock()
 	if shouldSkipDXGI(want, emptySince, time.Now()) {
-		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit); gerr == nil && !s.Uniform {
+		if s, gerr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit, req.Frame); gerr == nil && !s.Uniform {
 			s.Note = "dxgi was returning empty frames on this monitor (a fullscreen application); using gdi"
 			return s, nil
 		}
 	}
 
-	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit)
+	shot, err := d.captureOnce(ctx, disp, index, want, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit, req.Frame)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 	// the normal outcome, so the fallback runs before the caller ever sees it.
 	// Remember it per monitor so the next call does not pay for the blank attempt
 	// again; a frame with content clears the memory.
-	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit)
+	fallback, ferr := d.captureOnce(ctx, disp, index, screencapture.BackendGDI, maxEdge, req.ShowCursor, req.Grid, req.CursorMark, req.CursorZoomRadius, req.CursorZoomScale, req.CursorInsetCorner, req.TileLimit, req.Frame)
 	if ferr != nil {
 		// The duplication frame stands; its warning already says the capture may be
 		// empty, and the fallback failure is worth reporting alongside it.
@@ -236,7 +236,7 @@ func (d *desktop) Capture(ctx context.Context, req CaptureRequest) (*Shot, error
 }
 
 // captureOnce performs one capture with one backend.
-func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool, cursorMark bool, zoomRadius, zoomScale int, insetCorner string, tileLimit int) (*Shot, error) {
+func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, index int, want screencapture.Backend, maxEdge int, showCursor, grid bool, cursorMark bool, zoomRadius, zoomScale int, insetCorner string, tileLimit int, withFrame bool) (*Shot, error) {
 	// The capture is always taken at the monitor's native pixel size, and the
 	// downscale happens in Go afterwards.
 	//
@@ -311,6 +311,32 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		note = fmt.Sprintf("requested %s but %s ran", backendName(want), actual)
 	}
 
+	// The frame goes on before the plan is built, because it changes the delivered
+	// image's size and the plan has to describe the image that actually arrives.
+	// PadX/PadY carry the margin into the plan, so a coordinate read off the framed
+	// picture still maps to the right screen pixel.
+	var framedPadX, framedPadY int
+	if withFrame {
+		// The picture's own size before framing, for converting the cursor into picture
+		// pixels. The plan is not available yet at this point, so the arithmetic is done
+		// here — and it is the same arithmetic, which is why the factor is taken from the
+		// sizes rather than guessed.
+		pw, ph := out.Bounds().Dx(), out.Bounds().Dy()
+		spec := FrameSpec{}
+		if cur, cerr := d.Cursor(ctx); cerr == nil {
+			fx := float64(pw) / float64(disp.PixelWidth)
+			fy := float64(ph) / float64(disp.PixelHeight)
+			spec.HasCursor = true
+			spec.CursorX = int(float64(cur.X-disp.Bounds.X)*fx + 0.5)
+			spec.CursorY = int(float64(cur.Y-disp.Bounds.Y)*fy + 0.5)
+			spec.CursorVisible = cur.Visible
+		}
+		spec.Lines = []string{fmt.Sprintf("%dx%d  %s", pw, ph, actual)}
+		framed := Frame(out, spec)
+		out = framed.Image
+		framedPadX, framedPadY = framed.PadX, framed.PadY
+	}
+
 	// The plan is built from the image the model is actually about to receive, not
 	// from the size that was requested, so the mapping and the picture can never
 	// disagree.
@@ -319,6 +345,9 @@ func (d *desktop) captureOnce(ctx context.Context, disp screencapture.Display, i
 		disp.PixelWidth, disp.PixelHeight, out.Bounds().Dx(), out.Bounds().Dy())
 	if err != nil {
 		return nil, err
+	}
+	if framedPadX > 0 || framedPadY > 0 {
+		plan = plan.WithPad(framedPadX, framedPadY, out.Bounds().Dx(), out.Bounds().Dy())
 	}
 
 	// The cursor mark goes last, on top of the grid, and it does not influence which

@@ -35,6 +35,7 @@ import (
 	"winmcp/internal/panel"
 	"winmcp/internal/platform"
 	"winmcp/internal/safety"
+	"winmcp/internal/scriptlib"
 	"winmcp/internal/tools"
 )
 
@@ -246,6 +247,12 @@ func run() error {
 
 	server := tools.New(desktop, state)
 	server.Config = adaptSettings(mgr)
+	// The script library lives beside the config, not inside it: the config holds
+	// settings and the library holds user data, and one file would make "reset my
+	// settings" and "lose my scripts" the same action.
+	if libPath := tools.ScriptLibraryPathFor(path); libPath != "" {
+		server.Scripts = scriptlib.Open(libPath)
+	}
 	server.Logf = logf
 	// A held key must not survive the stop, and must not survive shutdown either: the
 	// process going away with W still down leaves the machine walking.

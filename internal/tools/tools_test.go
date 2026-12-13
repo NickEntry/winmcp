@@ -979,6 +979,18 @@ func callByName(t *testing.T, s *Server, name string) error {
 	case "screenshot_window":
 		_, _, err := s.ScreenshotWindow(ctx, nil, ScreenshotWindowIn{ID: 1})
 		return err
+	case "script_list":
+		_, _, err := s.ScriptList(ctx, nil, ScriptListIn{})
+		return err
+	case "script_get":
+		_, _, err := s.ScriptGet(ctx, nil, ScriptGetIn{Name: "x"})
+		return err
+	case "script_save":
+		_, _, err := s.ScriptSave(ctx, nil, ScriptSaveIn{Name: "x"})
+		return err
+	case "script_delete":
+		_, _, err := s.ScriptDelete(ctx, nil, ScriptDeleteIn{Name: "x"})
+		return err
 	}
 	t.Fatalf("unknown tool %q", name)
 	return nil

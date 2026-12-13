@@ -25,6 +25,7 @@ import (
 	"winmcp/internal/keyspec"
 	"winmcp/internal/platform"
 	"winmcp/internal/safety"
+	"winmcp/internal/scriptlib"
 	"winmcp/internal/watch"
 )
 
@@ -101,6 +102,10 @@ type Server struct {
 	plans map[int]coord.Plan
 	last  coord.Plan
 	have  bool
+
+	// Scripts is the saved-script library. Nil means the feature is off, which is what a
+	// build without a config path looks like.
+	Scripts *scriptlib.Store
 
 	// Watch detects input this program did not send, so a model can tell "the tool
 	// is broken" from "somebody moved the mouse". It is bracketed around each tool
@@ -637,6 +642,79 @@ state 取值：running | done | failed | aborted。
 **急停期间也允许调用**：中止是安全方向，按了急停的人不该再等着脚本自己跑完。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false)},
 	}, s.ScriptAbort)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_save",
+		Title: "保存脚本",
+		Description: `把一个脚本存进库，之后可以再取出来用。
+
+**不会自动保存。** 每一次 script_run 都是一次性的，跑完就没了；只有调用这个工具才会留下东西。这样库里的每一条都是有人特意存的，不是几十个差不多的拖拽堆在一起。
+
+参数：
+- name（必填）：名字，就是以后找它的钥匙。重名会替换，但要传 overwrite=true，免得打错一个字就把原来那个覆盖掉。
+- description（可选）：给自己以后看的备注。
+- steps（必填）：动作列表，格式和 script_run 一样。
+- overwrite（可选）：要替换同名脚本时必须传 true。
+
+返回：name、saved、steps、path、saved_at。
+
+必读的坑：
+- **steps 会先校验**。跑不起来的脚本不会被存——否则失败会在很久以后才出现，那时候已经想不起来为什么了。
+- 名字最长 64 字符。列表要能扫，太长就不叫列表了。
+- 存下来的脚本**不会自动执行**。要跑还是得自己调 script_run，把 steps 传过去。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.ScriptSave)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_list",
+		Title: "脚本库列表",
+		Description: `列出库里保存的脚本。
+
+参数：
+- query（可选）：按名字或备注过滤，不区分大小写。
+
+返回：{scripts[], count, path, note?}。每项含 name、description、steps（条数）、saved_at、updated_at、runs。
+
+说明：**列表里不含 steps 内容**。二十个脚本连步骤一起列出来是一堵读不完的墙；要看某一个的步骤用 script_get。
+
+必读的坑：
+- 库是空的，和「过滤后没匹配上」是两回事，note 里会分开说。
+- path 是文件位置，想备份或者手动编辑就去那儿。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.ScriptList)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_get",
+		Title: "查看脚本",
+		Description: `取出一个保存的脚本，含完整步骤。
+
+参数：
+- name（必填）：从 script_list 拿到的名字。
+
+返回：name、description、steps[]、step_count、saved_at、updated_at、runs。
+
+用途：把 steps 原样传给 script_run 就能重跑；或者看一眼当初怎么写的，改几个数再存回去。
+
+注意：**读脚本不会执行它。** 这个工具只返回内容。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.ScriptGet)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_delete",
+		Title: "删除脚本",
+		Description: `从库里删掉一个脚本。
+
+参数：
+- name（必填）：要删的名字。
+
+返回：name、deleted、remaining（删完还剩几个）。
+
+必读的坑：
+- **删了就没了**，没有回收站。想留着就先 script_get 把 steps 抄出来。
+- 名字不存在会报错，不会静默成功——打错字要能发现。
+- 这个工具只删库里的副本，不影响正在跑的脚本。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), IdempotentHint: true},
+	}, s.ScriptDelete)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "emergency_status",
@@ -1433,8 +1511,9 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 			"alt_tab", "script_run", "script_status", "script_abort",
 			"emergency_status", "emergency_resume", "capabilities", "unexpected_inputs",
 			"list_windows", "screenshot_window",
+			"script_save", "script_list", "script_get", "script_delete",
 		},
-		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window"},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get"},
 		Limits: LimitsCaps{
 			CapturesUAC:            false,
 			CapturesFullscreenApps: "gdi-fallback",
@@ -1445,7 +1524,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
 			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

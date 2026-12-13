@@ -9,6 +9,7 @@ package platform
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // NeedsElevationPrompt reports whether this process should relaunch itself elevated.
@@ -30,7 +31,7 @@ import (
 // The consequence is stated plainly rather than hidden: a person who declines once will
 // not be asked again, and clicks into elevated windows will keep being discarded until they
 // delete the marker or pass --elevate. That is the trade — one interruption, remembered.
-func NeedsElevationPrompt(explicit, declined, isQuery bool) bool {
+func NeedsElevationPrompt(explicit, declined, isQuery bool, version string) bool {
 	if isQuery {
 		return false
 	}
@@ -44,8 +45,8 @@ func NeedsElevationPrompt(explicit, declined, isQuery bool) bool {
 	if Elevated() {
 		return false
 	}
-	// First run only.
-	return !elevationDecided()
+	// First run of THIS version only.
+	return !elevationDecided(version)
 }
 
 // elevationMarker is where "the elevation question has been answered" is recorded.
@@ -65,16 +66,29 @@ var elevationMarkerOverride = func() string {
 	return filepath.Join(filepath.Dir(exe), ".elevation-asked")
 }
 
-// elevationDecided reports whether the question has been answered before.
-func elevationDecided() bool {
+// elevationDecided reports whether the question has been answered for THIS version.
+//
+// The version is part of the answer, not a detail beside it. A new build is a different
+// binary — different behaviour, possibly a different reason to want elevation — and
+// carrying an earlier "yes, I know" over to it means a fix shipped in that build never
+// reaches the person: they install the new version, it starts unelevated, clicks into an
+// elevated window are discarded, and nothing says why. That happened between 1.16.0 and
+// 1.16.1 on the real machine.
+//
+// The cost is one UAC prompt per upgrade, which is a fair price for "the program asks about
+// the version it is actually running".
+func elevationDecided(version string) bool {
 	p := elevationMarker()
 	if p == "" {
 		// Nowhere to record it. Asking every start would be worse than not asking, so a
 		// failure to locate the marker counts as "already decided".
 		return true
 	}
-	_, err := os.Stat(p)
-	return err == nil
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == version
 }
 
 // MarkElevationAsked records that the question has been put to the person.
@@ -82,10 +96,12 @@ func elevationDecided() bool {
 // It is called before the prompt rather than after, because the outcome is not always
 // knowable: a declined prompt and a crash in the middle both leave the question answered
 // from the program's point of view, and re-asking is the thing being avoided.
-func MarkElevationAsked() error {
+func MarkElevationAsked(version string) error {
 	p := elevationMarker()
 	if p == "" {
 		return nil
 	}
-	return os.WriteFile(p, []byte("The elevation prompt has been shown once. Delete this file to be asked again.\n"), 0o644)
+	// The file holds the version and nothing else: it is read back for comparison, so a
+	// sentence around it would have to be parsed out again.
+	return os.WriteFile(p, []byte(version+"\n"), 0o644)
 }

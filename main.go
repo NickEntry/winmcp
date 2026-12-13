@@ -138,10 +138,10 @@ func run() error {
 	// reconnect many times; prompting on every start would be unusable. So it happens when
 	// asked for (--elevate), or once on a first run that looks like a person starting it,
 	// and never when --no-elevate is given.
-	if platform.NeedsElevationPrompt(*elevate, *noElevate, *printCaps || *showVer) {
+	if platform.NeedsElevationPrompt(*elevate, *noElevate, *printCaps || *showVer, version) {
 		// Recorded before the prompt: a declined dialog and a crash mid-prompt both leave
 		// the question answered, and re-asking on every start is what this avoids.
-		if err := platform.MarkElevationAsked(); err != nil {
+		if err := platform.MarkElevationAsked(version); err != nil {
 			fmt.Fprintf(os.Stderr, "winmcp: could not record the elevation decision: %v\n", err)
 		}
 		if err := platform.RelaunchElevated(os.Args[1:]); err != nil {

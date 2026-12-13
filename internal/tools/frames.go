@@ -46,17 +46,22 @@ const (
 	// DefaultFrameEdge is the longest edge of a captured frame.
 	//
 	// Small on purpose: these are for spotting that something changed, not for reading
-	// it. 640 is enough to see a highlight or a toast appear, and a burst of sixteen of
-	// them stays readable.
+	// it. 640 is enough to see a highlight or a toast appear, and ten of them stay
+	// readable.
 	DefaultFrameEdge = 640
 	// DefaultFrameIntervalMs is the gap between frames.
 	//
 	// 100ms is ten frames a second, which catches anything that lasts more than a blink
 	// without producing a wall of near-identical images.
 	DefaultFrameIntervalMs = 100
-	// MaxFrames bounds one burst. Sixteen frames at 100ms is 1.6 seconds of coverage,
-	// which is longer than any transient prompt and short enough to stay readable.
-	MaxFrames = 16
+	// DefaultFrameCount is how many frames a burst takes when the caller does not say.
+	//
+	// Ten frames at 100ms is one second of coverage: long enough for a fade, a toast, or
+	// a control becoming valid, short enough to read as a sequence rather than a video.
+	DefaultFrameCount = 10
+	// MaxFrames bounds one burst. Twenty frames at 100ms is two seconds, which is past
+	// any transient prompt and still a readable number of images.
+	MaxFrames = 20
 	// MaxFrameIntervalMs bounds the spacing, so a burst cannot hold a call open for a
 	// minute.
 	MaxFrameIntervalMs = 5000
@@ -79,7 +84,7 @@ type CaptureFrames struct {
 	// same name as its own struct does not get promoted into the schema, so the parameter
 	// silently vanished from every tool while the other two appeared. A model cannot ask
 	// for something the schema does not list.
-	Frames int `json:"capture_frames,omitempty" jsonschema:"take a short burst of low-resolution frames around this action, so feedback that lasts under a second can be seen. DEFAULT 0 (off). Use it when a button seems to do nothing, when a prompt flashes, or when testing a long press — a single screenshot taken afterwards misses all of those"`
+	Frames int `json:"capture_frames,omitempty" jsonschema:"take a short burst of low-resolution frames around this action, so feedback that lasts under a second can be seen. DEFAULT 0 (off); recommended 10 frames at 100ms. Use it when a button seems to do nothing, when a prompt flashes, or when testing a long press — a single screenshot taken afterwards misses all of those. The count and interval are honoured exactly, so 10 frames at 100ms costs about a second"`
 	// CaptureIntervalMs is the gap between frames.
 	CaptureIntervalMs int `json:"capture_interval_ms,omitempty" jsonschema:"gap between captured frames in milliseconds; omit for 100. Ten frames a second catches anything lasting more than a blink"`
 	// CaptureMaxEdge is the longest edge of each frame.
@@ -125,6 +130,11 @@ func frameRequestFrom(req mcp.Request) frameRequest {
 		IntervalMs: raw.CaptureIntervalMs,
 		MaxEdge:    raw.CaptureMaxEdge,
 	}
+	// "capture_frames": 0 means off, which is the default. A caller who wants frames but
+	// does not say how many gets the recommended burst rather than a surprise minimum.
+	if f.Frames < 0 {
+		f.Frames = DefaultFrameCount
+	}
 	if f.IntervalMs <= 0 {
 		f.IntervalMs = DefaultFrameIntervalMs
 	}
@@ -151,44 +161,30 @@ type capturedFrame struct {
 	Err error
 }
 
-// MinFrames is the fewest frames a burst produces, however fast the action was.
+// captureBurst takes exactly the frames that were asked for.
 //
-// Stopping the moment the action returns was the first design and it was wrong: a click
-// returns in under a millisecond, so the burst ended with one frame and nothing to compare
-// it against. One picture of a thing that changed is not evidence that it changed. Two is
-// the minimum that can show a difference, so a burst always reaches two before it stops
-// caring whether the action is still running.
-const MinFrames = 2
-
-// captureBurst takes frames until stop is closed or the requested count is reached.
+// It runs alongside the action and keeps going after the action returns, because most of
+// what a burst is for happens AFTER the input lands: a fade, a toast, a control turning
+// valid. Stopping when the action returned was the first design, and on a real machine it
+// produced three frames from a request of six — the action was faster than the burst, and
+// the interesting part had not happened yet.
 //
-// It runs alongside the action rather than after it: the whole point is the feedback that
-// exists while the input is being delivered. Frames are taken at the requested interval,
-// and the loop stops when the action returns — but never before MinFrames, because a
-// single frame cannot show a change.
-func (s *Server) captureBurst(ctx context.Context, spec frameRequest, stop <-chan struct{}) []capturedFrame {
+// So the count and the interval are honoured exactly. A caller who asks for ten frames at
+// 100ms waits about a second and gets ten frames; that is the trade, and it is the
+// caller's to make by choosing the numbers.
+func (s *Server) captureBurst(ctx context.Context, spec frameRequest) []capturedFrame {
 	if spec.zero() || s.Desktop == nil {
 		return nil
 	}
-	want := spec.Frames
-	if want < MinFrames {
-		want = MinFrames
-	}
-	out := make([]capturedFrame, 0, want)
+	out := make([]capturedFrame, 0, spec.Frames)
 	ticker := newInterval(spec.IntervalMs)
 	defer ticker.Stop()
 
-	for i := 0; i < want; i++ {
-		// The first frame is taken immediately: an action that returns in under one
-		// interval should still produce the picture it started from.
+	for i := 0; i < spec.Frames; i++ {
+		// The first frame is taken immediately: it is the "before" picture, and waiting an
+		// interval for it would mean the action had already happened.
 		if i > 0 {
 			select {
-			case <-stop:
-				if i >= MinFrames {
-					return out
-				}
-				// Fewer than the minimum: take this frame anyway. A caller who asked for
-				// frames gets enough of them to compare, even when the action was instant.
 			case <-ctx.Done():
 				return out
 			case <-ticker.C:
@@ -231,18 +227,17 @@ func (s *Server) FrameCaptureMiddleware() mcp.Middleware {
 				return next(ctx, method, req)
 			}
 
-			stop := make(chan struct{})
+			// The burst runs alongside the action and keeps going after it returns: most
+			// of what it is for happens after the input lands.
 			var frames []capturedFrame
 			var wg sync.WaitGroup
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				frames = s.captureBurst(ctx, spec, stop)
+				frames = s.captureBurst(ctx, spec)
 			}()
 
 			res, err := next(ctx, method, req)
-
-			close(stop)
 			wg.Wait()
 
 			appendFrames(res, frames, spec)

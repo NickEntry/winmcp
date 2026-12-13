@@ -55,42 +55,42 @@ func TestFrameBurstProducesFramesAndSaysSo(t *testing.T) {
 	}
 }
 
-// However fast the action, a burst must produce enough frames to compare.
+// The count asked for is the count delivered, even when the action returns instantly.
 //
 // The first design stopped the moment the action returned. A click returns in under a
-// millisecond, so the burst ended with ONE frame — and one picture of a thing that changed
-// is not evidence that it changed. This test failed intermittently on exactly that, which
-// is the kind of bug that ships because a test suite that runs once in a while passes.
-func TestBurstAlwaysProducesEnoughToCompare(t *testing.T) {
+// millisecond, so a request of six frames produced three on the real machine — the action
+// was faster than the burst, and the part worth seeing had not happened yet. Frames are
+// for what happens AFTER the input lands, so the burst keeps going.
+func TestBurstDeliversTheCountAskedFor(t *testing.T) {
 	s, _, _ := newTestServer(t)
-	// An action that returns instantly, and one frame requested.
-	args := map[string]any{"capture_frames": 1, "capture_interval_ms": 1}
+	args := map[string]any{"capture_frames": 5, "capture_interval_ms": 1}
 	res := runWithFrames(t, s, "mouse_click", args)
 
-	if got := countImages(res); got < MinFrames {
-		t.Errorf("got %d frames from an instant action, want at least %d: "+
-			"one frame cannot show a change", got, MinFrames)
+	if got := countImages(res); got != 5 {
+		t.Errorf("got %d frames, want exactly 5: the count is the caller's to choose", got)
 	}
 }
 
-// A burst must not hold the call open for its full duration when the action finishes
-// early: the frames exist to explain the action, not to pace it.
-func TestFrameBurstStopsWhenTheActionReturns(t *testing.T) {
+// The interval is honoured, which means the call takes about frames x interval. That cost
+// is the caller's to accept by choosing the numbers, so the test pins the relationship
+// rather than pretending the burst is free.
+func TestBurstHonoursTheInterval(t *testing.T) {
 	s, _, _ := newTestServer(t)
-	// Ask for the maximum at a long interval. If the burst ran to completion the test
-	// would take MaxFrames * interval; it must return almost immediately instead.
-	args := map[string]any{"capture_frames": MaxFrames, "capture_interval_ms": 1000}
+	// Four frames at 50ms: three gaps, so roughly 150ms.
+	args := map[string]any{"capture_frames": 4, "capture_interval_ms": 50}
 
 	start := time.Now()
 	res := runWithFrames(t, s, "mouse_click", args)
 	elapsed := time.Since(start)
 
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("a fast action took %v with a 1s frame interval; the burst did not stop with the action", elapsed)
+	if got := countImages(res); got != 4 {
+		t.Fatalf("got %d frames, want 4", got)
 	}
-	// It should still have produced the first frame, which is taken immediately.
-	if countImages(res) == 0 {
-		t.Error("no frames at all: the first frame must be taken before waiting for any interval")
+	if elapsed < 100*time.Millisecond {
+		t.Errorf("a 4-frame burst at 50ms took %v; the interval was not honoured", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("a 4-frame burst at 50ms took %v, which is far longer than the intervals account for", elapsed)
 	}
 }
 
@@ -268,4 +268,32 @@ func countImages(res mcp.Result) int {
 		}
 	}
 	return n
+}
+
+// The recommended numbers in the description must be the ones the code actually uses.
+//
+// A description that recommends 10 frames at 100ms while the default is something else is
+// worse than no recommendation: a caller follows it, gets different behaviour, and has no
+// way to tell which number was in effect.
+func TestDescriptionMatchesTheDefaults(t *testing.T) {
+	if DefaultFrameCount != 10 {
+		t.Errorf("DefaultFrameCount = %d, but the description recommends 10", DefaultFrameCount)
+	}
+	if DefaultFrameIntervalMs != 100 {
+		t.Errorf("DefaultFrameIntervalMs = %d, but the description recommends 100ms", DefaultFrameIntervalMs)
+	}
+	if DefaultFrameEdge != 640 {
+		t.Errorf("DefaultFrameEdge = %d, but the description says 640", DefaultFrameEdge)
+	}
+
+	// And the constants the description quotes must be the ones the parser applies.
+	spec := frameRequestFrom(callWithArgs(t, "mouse_click", map[string]any{"capture_frames": 10}))
+	if spec.IntervalMs != DefaultFrameIntervalMs {
+		t.Errorf("a burst with no interval got %dms, but the description says %dms",
+			spec.IntervalMs, DefaultFrameIntervalMs)
+	}
+	if spec.MaxEdge != DefaultFrameEdge {
+		t.Errorf("a burst with no max edge got %d, but the description says %d",
+			spec.MaxEdge, DefaultFrameEdge)
+	}
 }

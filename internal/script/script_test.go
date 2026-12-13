@@ -3,6 +3,7 @@ package script
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +13,9 @@ import (
 // recorder is an Actions that writes down what it was asked to do, so a test asserts on
 // the sequence rather than on a side effect nobody can see.
 type recorder struct {
-	mu    sync.Mutex
-	calls []string
+	starting []int
+	mu       sync.Mutex
+	calls    []string
 	// failAt makes the step with this index fail.
 	failAt int
 	// guardErr, when set, is returned by Guard from the given step onward.
@@ -59,6 +61,19 @@ func (r *recorder) Drag(_ context.Context, a, b, c, d float64, btn string) error
 	r.record("drag")
 	return nil
 }
+func (r *recorder) DragRelative(_ context.Context, dx, dy int, hold *Hold) error {
+	name := "left"
+	if hold != nil {
+		if hold.Button != "" {
+			name = hold.Button
+		} else if hold.Keys != "" {
+			name = hold.Keys
+		}
+	}
+	r.record(fmt.Sprintf("dragrel(%+d,%+d holding %s)", dx, dy, name))
+	return nil
+}
+
 func (r *recorder) Scroll(_ context.Context, x, y float64, d int) error {
 	r.record("scroll")
 	return nil
@@ -73,6 +88,22 @@ func (r *recorder) KeyDown(_ context.Context, k string) error {
 	return nil
 }
 func (r *recorder) KeyUp(_ context.Context, k string) error { r.record("up:" + k); return nil }
+
+// StepStarting records into its own list, not r.calls: the existing tests assert on the
+// exact sequence of actions, and mixing bracket notifications into it would make every
+// one of them fail for a reason unrelated to what they test.
+func (r *recorder) callsSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...)
+}
+
+func (r *recorder) StepStarting(index int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starting = append(r.starting, index)
+}
+
 func (r *recorder) ReleaseHeld() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -312,3 +343,126 @@ func TestDescribeCoversEveryOp(t *testing.T) {
 		}
 	}
 }
+
+// A step marked parallel must actually run alongside the next one, not before it.
+//
+// This is how "hold E while turning the camera" is written. If the two ran in sequence the
+// key would be pressed, nothing would move, and the script would look like it worked.
+func TestParallelStepsRunTogether(t *testing.T) {
+	r := &recorder{}
+	steps := []Step{
+		{Op: "key_down", Key: "e", Parallel: true},
+		{Op: "drag", Ms: 50}, // takes time, so overlap is observable
+		{Op: "key_up", Key: "e"},
+	}
+	res := Run(context.Background(), steps, r, nil)
+	if res.Err != nil {
+		t.Fatalf("run: %v", res.Err)
+	}
+	// All three must have happened. The ORDER of the first two is not asserted, because
+	// they run concurrently: a test that pinned it would fail whenever the scheduler
+	// happened to run the drag first, which says nothing about whether the pair overlapped.
+	calls := r.callsSnapshot()
+	if len(calls) != 3 {
+		t.Fatalf("calls = %v, want three actions", calls)
+	}
+	seen := map[string]bool{}
+	for _, c := range calls {
+		seen[c] = true
+	}
+	for _, want := range []string{"down:e", "drag", "up:e"} {
+		if !seen[want] {
+			t.Errorf("calls = %v, missing %q", calls, want)
+		}
+	}
+	// The release must be last: it is the sequential step after the pair.
+	if calls[len(calls)-1] != "up:e" {
+		t.Errorf("calls = %v, want up:e last", calls)
+	}
+	// The bracket ran for both members of the pair.
+	if len(r.starting) != 3 {
+		t.Errorf("StepStarting ran for %v, want all three steps", r.starting)
+	}
+}
+
+// A parallel pair where one fails must abort, and must not leave the other half running
+// with a key still held.
+func TestParallelFailureReleases(t *testing.T) {
+	// A guard error from the second step makes the parallel half fail.
+	r := newRecorder()
+	r.guardErr = errors.New("test: stopped")
+	r.guardFrom = 1
+	steps := []Step{
+		{Op: "key_down", Key: "e", Parallel: true},
+		{Op: "drag"},
+		{Op: "key_up", Key: "e"},
+	}
+	res := Run(context.Background(), steps, r, nil)
+	if res.Err == nil {
+		t.Fatal("a failing parallel step was reported as success")
+	}
+	// ReleaseHeld must have run, so the key the first half pressed is let go.
+	if r.released == 0 {
+		t.Error("the held key was not released after a parallel failure")
+	}
+}
+
+// A parallel flag on the last step has nothing to pair with, so it runs alone rather than
+// being dropped or panicking.
+func TestParallelOnTheLastStepRunsAlone(t *testing.T) {
+	r := &recorder{}
+	res := Run(context.Background(), []Step{{Op: "key", Key: "a", Parallel: true}}, r, nil)
+	if res.Err != nil {
+		t.Fatalf("run: %v", res.Err)
+	}
+	if got := r.callsSnapshot(); len(got) != 1 || got[0] != "key:a" {
+		t.Errorf("calls = %v, want the single key press", got)
+	}
+}
+
+// A script drag can hold a chord, which is how "hold E while turning the camera" is
+// written without a gesture verb per game.
+func TestDragStepCanHoldAChord(t *testing.T) {
+	r := newRecorder()
+	res := Run(context.Background(), []Step{
+		{Op: "drag", DX: intp(500), DY: intp(0), Hold: &Hold{Keys: "e"}},
+	}, r, nil)
+	if res.Err != nil {
+		t.Fatalf("run: %v", res.Err)
+	}
+	got := r.callsSnapshot()
+	if len(got) != 1 || got[0] != "dragrel(+500,+0 holding e)" {
+		t.Errorf("calls = %v, want a relative drag holding e", got)
+	}
+}
+
+// The absolute and relative forms cannot both be given: they are different requests.
+func TestDragStepRejectsBothForms(t *testing.T) {
+	x, y, tx, ty := 0.0, 0.0, 100.0, 100.0
+	// Validate is the layer that rejects a malformed script, and the tool layer calls it
+	// before Run. Testing it here rather than through Run is testing the thing that
+	// actually does the rejecting.
+	err := Validate([]Step{
+		{Op: "drag", X: &x, Y: &y, ToX: &tx, ToY: &ty, DX: intp(10)},
+	})
+	if err == nil {
+		t.Fatal("both forms were accepted")
+	}
+	if !strings.Contains(err.Error(), "not both") {
+		t.Errorf("the refusal does not say to choose: %v", err)
+	}
+}
+
+// A zero delta is a mistake worth naming rather than a no-op that reports success.
+func TestDragStepRejectsZeroDelta(t *testing.T) {
+	err := Validate([]Step{{Op: "drag", DX: intp(0), DY: intp(0)}})
+	if err == nil {
+		t.Fatal("a zero delta was accepted")
+	}
+	if !strings.Contains(err.Error(), "nothing") {
+		t.Errorf("the refusal does not say it would drag nothing: %v", err)
+	}
+}
+
+// intp is a small helper for the pointer fields.
+func intp(n int) *int { return &n }

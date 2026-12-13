@@ -997,6 +997,9 @@ func callByName(t *testing.T, s *Server, name string) error {
 	case "script_delete":
 		_, _, err := s.ScriptDelete(ctx, nil, ScriptDeleteIn{Name: "x"})
 		return err
+	case "script_frames":
+		_, _, err := s.ScriptFrames(ctx, nil, ScriptStatusIn{})
+		return err
 	}
 	t.Fatalf("unknown tool %q", name)
 	return nil

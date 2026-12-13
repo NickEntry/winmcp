@@ -619,11 +619,19 @@ func (s *Server) Register(srv *mcp.Server) {
 
 参数：
 - steps（必填）：动作数组，每项有 op 和各自的字段。支持的 op：
-  - move{x,y}、click{x,y,button?,clicks?}、drag{x,y,to_x,to_y,button?}、scroll{x,y,delta}
+  - move{x,y}、click{x,y,button?,clicks?}、scroll{x,y,delta}
+  - drag：两种写法，绝对 from_x/from_y + to_x/to_y，或相对 dx/dy（可带 hold）
   - type{text}、key{key,times?}、key_down{key}、key_up{key}、wait{ms}
 - name（可选）：给这个脚本起个名字，出现在状态和日志里。
 
-返回：立即返回 {id, total, state:"running"}，脚本在后台跑。
+**并行**：某一步加 "parallel": true，它就和**下一步同时执行**，两者都完成才算这一步结束。
+这是「按住 E 的同时转视角」的写法：key_down 和 drag 一起开始，各自结束。只有顺序步骤的话，就得把它塞进一个手势动词里，而那个动词只能覆盖拖拽。
+
+**drag 的 hold**：hold 写成 {"keys": "e"} 或 {"button": "right"}。捕获了指针的游戏只认相对写法，绝对定位会被忽略。
+
+**每步可以抓帧**：在某一步上写 capture_frames（配合 capture_interval_ms / capture_max_edge），那一步就会在前后抓一串低清帧，跑完用 script_frames 取。写在步骤上而不是脚本上，因为抓帧贵，只有部分步骤有值得看的东西。
+
+返回：立即返回 {id, total, state:"running"}，脚本在后台跑。用 script_status 查进度，script_abort 停下，script_frames 取抓到的帧。
 
 坐标：脚本里的 x/y 一律是**物理屏幕像素**，不是截图像素。脚本要可重复，就不能依赖某次截图的缩放。
 
@@ -658,6 +666,24 @@ state 取值：running | done | failed | aborted。
 - 查一个刚被取消的脚本，可能短暂看到 state=running——取消是异步的，等一两轮再查。`,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.ScriptStatus)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "script_frames",
+		Title: "脚本抓的帧",
+		Description: `取出脚本运行时按步骤抓的低清帧。
+
+参数：
+- id（可选）：脚本 id；省略=最近的那一个。
+
+返回：若干 image/png 内容块 + 一行说明（几张、来自第几步），以及结构化字段 id/frames/steps。
+
+为什么单独一个工具：帧是图，很大。放进 script_status 会让每次轮询都背着十几张图，而轮询正是等脚本跑完时要做的事。
+
+用法：在 script_run 的某一步上写 capture_frames，跑完之后用这个工具取。步骤上不写就没有帧。
+
+注意：只保留最近 8 个脚本的帧；更早的会被丢掉。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.ScriptFrames)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "script_abort",
@@ -1564,9 +1590,9 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 			"alt_tab", "script_run", "script_status", "script_abort",
 			"emergency_status", "emergency_resume", "capabilities", "unexpected_inputs",
 			"list_windows", "screenshot_window",
-			"script_save", "script_list", "script_get", "script_delete",
+			"script_save", "script_list", "script_get", "script_delete", "script_frames",
 		},
-		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get"},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames"},
 		Limits: LimitsCaps{
 			CapturesUAC:            false,
 			CapturesFullscreenApps: "gdi-fallback",
@@ -1577,7 +1603,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
 			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

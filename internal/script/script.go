@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,6 +40,12 @@ type Step struct {
 	Y   *float64 `json:"y,omitempty"`
 	ToX *float64 `json:"to_x,omitempty"`
 	ToY *float64 `json:"to_y,omitempty"`
+	// DX, DY are the relative form of a drag: how far to move, not where to.
+	//
+	// Pointers for the same reason as x/y: a zero delta is a mistake worth naming, and
+	// an omitted one is a different request.
+	DX *int `json:"dx,omitempty"`
+	DY *int `json:"dy,omitempty"`
 
 	Button string `json:"button,omitempty"`
 	Clicks int    `json:"clicks,omitempty"`
@@ -49,6 +56,40 @@ type Step struct {
 	// Times repeats a key press within one step, e.g. tab three times.
 	Times int `json:"times,omitempty"`
 	Ms    int `json:"ms,omitempty"`
+
+	// Hold is what a relative drag presses for its duration: a button, or a key chord.
+	//
+	// It exists because the gesture a script needs is often not "press left and move" —
+	// in Genshin's editor the right button turns the camera, the middle pans, and an
+	// ability is a letter held while the camera turns. Without it a script has to split
+	// that into key_down, a move, and key_up, and the timing between three calls is not
+	// the timing of one gesture.
+	Hold *Hold `json:"hold,omitempty"`
+
+	// CaptureFrames takes a burst of low-resolution frames around THIS step.
+	//
+	// Per step rather than per script because a burst is expensive and only some steps
+	// have anything worth watching. A script that captured around every step would
+	// produce dozens of images nobody reads.
+	CaptureFrames     int `json:"capture_frames,omitempty"`
+	CaptureIntervalMs int `json:"capture_interval_ms,omitempty"`
+	CaptureMaxEdge    int `json:"capture_max_edge,omitempty"`
+
+	// Parallel marks a step that runs alongside the NEXT one instead of after it.
+	//
+	// It is how "hold E while turning the camera" is expressed without a gesture verb:
+	// the key_down and the drag both start, and both finish when they finish. A script
+	// language with only sequential steps forces that into one call, which works for a
+	// drag but not for anything the drag verb does not cover.
+	Parallel bool `json:"parallel,omitempty"`
+}
+
+// Hold is what a drag presses.
+type Hold struct {
+	// Button is "left", "right" or "middle".
+	Button string `json:"button,omitempty"`
+	// Keys is a chord to hold, e.g. "ctrl" or "shift+alt".
+	Keys string `json:"keys,omitempty"`
 }
 
 // The operations a script may use.
@@ -115,8 +156,20 @@ func Validate(steps []Step) error {
 				return &ValidationError{Index: i, Why: fmt.Sprintf("clicks=%d is outside 1..3", s.Clicks)}
 			}
 		case OpDrag:
-			if !s.hasXY() || !s.hasTo() {
-				return &ValidationError{Index: i, Why: "drag needs from x/y and to_x/to_y"}
+			// Two forms, like the tool: absolute (from + to) or relative (dx/dy).
+			rel := s.DX != nil || s.DY != nil
+			if rel {
+				if s.hasXY() || s.hasTo() {
+					return &ValidationError{Index: i, Why: "drag takes either from_x/from_y + to_x/to_y, or dx/dy, not both"}
+				}
+				if s.dx() == 0 && s.dy() == 0 {
+					return &ValidationError{Index: i, Why: "drag with dx and dy both 0 would drag nothing"}
+				}
+			} else if !s.hasXY() || !s.hasTo() {
+				return &ValidationError{Index: i, Why: "drag needs from x/y and to_x/to_y, or dx/dy"}
+			}
+			if s.Hold != nil && s.Hold.Button != "" && s.Hold.Keys != "" {
+				return &ValidationError{Index: i, Why: "hold takes a button or keys, not both"}
 			}
 		case OpScroll:
 			if !s.hasXY() {
@@ -188,6 +241,8 @@ type Actions interface {
 	Move(ctx context.Context, x, y float64) error
 	Click(ctx context.Context, x, y float64, button string, clicks int) error
 	Drag(ctx context.Context, fx, fy, tx, ty float64, button string) error
+	// DragRelative moves by a delta, which is the only form a captured pointer acts on.
+	DragRelative(ctx context.Context, dx, dy int, hold *Hold) error
 	Scroll(ctx context.Context, x, y float64, delta int) error
 	Type(ctx context.Context, text string) error
 	Key(ctx context.Context, chord string) error
@@ -195,6 +250,13 @@ type Actions interface {
 	KeyUp(ctx context.Context, chord string) error
 	// ReleaseHeld lets go of everything the script left down.
 	ReleaseHeld() []string
+
+	// StepStarting is called just before a step runs, for work that has to bracket it —
+	// capturing frames around the action, in this program. It is part of the interface
+	// rather than an optional hook because a step that silently skipped its bracket would
+	// look like it ran and produced no evidence, which is the failure the bracket exists
+	// to prevent.
+	StepStarting(index int)
 }
 
 // Result is what a finished script reports.
@@ -219,7 +281,9 @@ func Run(ctx context.Context, steps []Step, acts Actions, onStep func(index int)
 		normalised[i] = s
 	}
 
-	for i, s := range normalised {
+	for i := 0; i < len(normalised); i++ {
+		s := normalised[i]
+
 		// The guard runs before every step, including the first: the stop could have
 		// engaged between the call arriving and this goroutine starting.
 		if err := acts.Guard(i, s.Op); err != nil {
@@ -231,6 +295,56 @@ func Run(ctx context.Context, steps []Step, acts Actions, onStep func(index int)
 			return Result{StepsRun: i, Total: len(normalised), Err: err, Aborted: true}
 		}
 
+		// A step marked parallel runs alongside the one after it.
+		//
+		// That is how "hold E while turning the camera" is written: the key_down and the
+		// drag start together and both finish when they finish. Sequential-only steps
+		// force it into one gesture verb, which covers a drag but not everything else a
+		// script might want held while something else happens.
+		if s.Parallel && i+1 < len(normalised) {
+			next := normalised[i+1]
+			if err := acts.Guard(i+1, next.Op); err != nil {
+				acts.ReleaseHeld()
+				return Result{StepsRun: i, Total: len(normalised), Err: err, Aborted: true}
+			}
+			// Both run; the pair finishes when the slower one does. An error from either
+			// aborts the script, because a half-executed pair leaves a key held with
+			// nothing that will release it.
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			var firstErr error
+			var failedAt int
+			record := func(idx int, err error) {
+				if err == nil {
+					return
+				}
+				mu.Lock()
+				if firstErr == nil {
+					firstErr, failedAt = err, idx
+				}
+				mu.Unlock()
+			}
+			acts.StepStarting(i)
+			acts.StepStarting(i + 1)
+			wg.Add(2)
+			go func() { defer wg.Done(); record(i, do(ctx, s, acts)) }()
+			go func() { defer wg.Done(); record(i+1, do(ctx, next, acts)) }()
+			wg.Wait()
+
+			if firstErr != nil {
+				acts.ReleaseHeld()
+				return Result{StepsRun: failedAt, Total: len(normalised),
+					Err: fmt.Errorf("step %d (%s): %w", failedAt+1, normalised[failedAt].Op, firstErr)}
+			}
+			if onStep != nil {
+				onStep(i)
+				onStep(i + 1)
+			}
+			i++ // both steps are done
+			continue
+		}
+
+		acts.StepStarting(i)
 		if err := do(ctx, s, acts); err != nil {
 			acts.ReleaseHeld()
 			return Result{StepsRun: i, Total: len(normalised), Err: fmt.Errorf("step %d (%s): %w", i+1, s.Op, err)}
@@ -252,6 +366,9 @@ func do(ctx context.Context, s Step, acts Actions) error {
 		x, y := s.xy()
 		return acts.Click(ctx, x, y, s.Button, s.Clicks)
 	case OpDrag:
+		if s.DX != nil || s.DY != nil {
+			return acts.DragRelative(ctx, s.dx(), s.dy(), s.Hold)
+		}
 		x, y := s.xy()
 		tx, ty := s.to()
 		return acts.Drag(ctx, x, y, tx, ty, s.Button)
@@ -298,6 +415,21 @@ func wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// dx and dy read the relative deltas, defaulting to 0.
+func (s Step) dx() int {
+	if s.DX == nil {
+		return 0
+	}
+	return *s.DX
+}
+
+func (s Step) dy() int {
+	if s.DY == nil {
+		return 0
+	}
+	return *s.DY
+}
+
 // Describe renders a step in one line, for a log or a status reply.
 func Describe(s Step) string {
 	switch s.Op {
@@ -316,6 +448,17 @@ func Describe(s Step) string {
 		x, y := s.xy()
 		return fmt.Sprintf("click(%.0f,%.0f,%s×%d)", x, y, b, n)
 	case OpDrag:
+		if s.DX != nil || s.DY != nil {
+			hold := "left"
+			if s.Hold != nil {
+				if s.Hold.Button != "" {
+					hold = s.Hold.Button
+				} else if s.Hold.Keys != "" {
+					hold = s.Hold.Keys
+				}
+			}
+			return fmt.Sprintf("dragrel(%+d,%+d holding %s)", s.dx(), s.dy(), hold)
+		}
 		x, y := s.xy()
 		tx, ty := s.to()
 		return fmt.Sprintf("drag(%.0f,%.0f→%.0f,%.0f)", x, y, tx, ty)

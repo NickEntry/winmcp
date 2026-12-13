@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -88,6 +89,8 @@ type job struct {
 	current int
 	log     []string
 	result  *script.Result
+	// frames holds the bursts taken for steps that asked for them, keyed by step index.
+	frames map[int][]capturedFrame
 	// finished is set when the job reaches a terminal state, and only then. It is
 	// what makes elapsed_ms a measurement instead of a moving number: computing
 	// time.Since(Started) on every snapshot kept growing after the job was done,
@@ -110,6 +113,9 @@ type Status struct {
 	ElapsedMs int      `json:"elapsed_ms"`
 	Log       []string `json:"log,omitempty"`
 	Error     string   `json:"error,omitempty"`
+	// Frames counts the bursts taken, per step index, so a reader can tell "no frames
+	// were asked for" from "frames were asked for and this step has none yet".
+	FrameSteps []int `json:"frame_steps,omitempty"`
 }
 
 func (j *job) snapshot() Status {
@@ -146,6 +152,10 @@ func (j *job) snapshot() Status {
 	if j.result != nil && j.result.Err != nil {
 		st.Error = j.result.Err.Error()
 	}
+	for idx := range j.frames {
+		st.FrameSteps = append(st.FrameSteps, idx+1)
+	}
+	sort.Ints(st.FrameSteps)
 	return st
 }
 
@@ -216,6 +226,39 @@ func (s *Server) runScript(ctx context.Context, j *job) {
 	defer j.cancel()
 
 	acts := &scriptActions{srv: s, ctxSpace: "screen"}
+
+	// A step that asked for frames gets a burst around itself.
+	//
+	// Per step rather than per script: a burst is expensive and only some steps have
+	// anything worth watching. A script that captured around every step would produce
+	// dozens of images nobody reads.
+	acts.onStep = func(i int) {
+		spec := frameRequest{
+			Frames:     j.Steps[i].CaptureFrames,
+			IntervalMs: j.Steps[i].CaptureIntervalMs,
+			MaxEdge:    j.Steps[i].CaptureMaxEdge,
+		}
+		if spec.zero() {
+			return
+		}
+		if spec.IntervalMs <= 0 {
+			spec.IntervalMs = DefaultFrameIntervalMs
+		}
+		if spec.MaxEdge <= 0 {
+			spec.MaxEdge = DefaultFrameEdge
+		}
+		if spec.Frames > MaxFrames {
+			spec.Frames = MaxFrames
+		}
+		frames := s.captureBurst(ctx, spec)
+		j.mu.Lock()
+		if j.frames == nil {
+			j.frames = map[int][]capturedFrame{}
+		}
+		j.frames[i] = frames
+		j.mu.Unlock()
+	}
+
 	res := script.Run(ctx, j.Steps, acts, func(i int) {
 		j.mu.Lock()
 		j.current = i + 1
@@ -257,6 +300,30 @@ func (s *Server) runScript(ctx context.Context, j *job) {
 // ScriptStatusIn selects a job; empty means the current or last one.
 type ScriptStatusIn struct {
 	ID string `json:"id,omitempty" jsonschema:"the job id from script_run; omit for the most recent job"`
+}
+
+// currentJob finds a job by id, or the most recent one when id is empty.
+//
+// The caller holds scriptMu; this does not take it again.
+func (s *Server) currentJob(id string) *job {
+	if id == "" {
+		if s.script != nil {
+			return s.script
+		}
+		if n := len(s.history); n > 0 {
+			return s.history[n-1]
+		}
+		return nil
+	}
+	if s.script != nil && s.script.ID == id {
+		return s.script
+	}
+	for _, j := range s.history {
+		if j.ID == id {
+			return j
+		}
+	}
+	return nil
 }
 
 // ScriptStatus reports what a script is doing or how it ended.
@@ -306,6 +373,57 @@ type ScriptAbortIn struct {
 	ID string `json:"id,omitempty" jsonschema:"the job to stop; omit for the running one"`
 }
 
+// ScriptFrames returns the bursts taken for a job, in step order.
+//
+// It is a separate call from script_status because the images are large: a status poll
+// that carried sixteen frames every time would make polling expensive, and polling is
+// what a caller does while waiting.
+func (s *Server) ScriptFrames(_ context.Context, _ *mcp.CallToolRequest, in ScriptStatusIn) (*mcp.CallToolResult, ScriptFramesOut, error) {
+	s.scriptMu.Lock()
+	j := s.currentJob(in.ID)
+	s.scriptMu.Unlock()
+	if j == nil {
+		return nil, ScriptFramesOut{}, fmt.Errorf("no script with that id")
+	}
+	j.mu.Lock()
+	frames := make(map[int][]capturedFrame, len(j.frames))
+	for k, v := range j.frames {
+		frames[k] = v
+	}
+	j.mu.Unlock()
+
+	out := ScriptFramesOut{ID: j.ID}
+	content := make([]mcp.Content, 0, 16)
+	indices := make([]int, 0, len(frames))
+	for idx := range frames {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	for _, idx := range indices {
+		for _, f := range frames[idx] {
+			if f.Err != nil {
+				continue
+			}
+			content = append(content, &mcp.ImageContent{MIMEType: "image/png", Data: f.PNG})
+			out.Frames++
+		}
+		out.Steps = append(out.Steps, idx+1)
+	}
+	if out.Frames == 0 {
+		return nil, out, fmt.Errorf("this script took no frames: set capture_frames on a step")
+	}
+	content = append(content, &mcp.TextContent{Text: fmt.Sprintf(
+		"%d 张低清帧，来自第 %v 步。按步骤顺序排列。", out.Frames, out.Steps)})
+	return &mcp.CallToolResult{Content: content}, out, nil
+}
+
+// ScriptFramesOut describes what was returned.
+type ScriptFramesOut struct {
+	ID     string `json:"id"`
+	Frames int    `json:"frames"`
+	Steps  []int  `json:"steps,omitempty"`
+}
+
 // ScriptAbortOut reports what happened.
 type ScriptAbortOut struct {
 	ID       string   `json:"id"`
@@ -351,6 +469,10 @@ func (s *Server) ScriptAbort(_ context.Context, _ *mcp.CallToolRequest, in Scrip
 type scriptActions struct {
 	srv      *Server
 	ctxSpace string
+	// onStep runs the per-step bracket. It is a field rather than a method so a caller
+	// that does not need one pays nothing; the StepStarting method is what the runner
+	// calls and it is a no-op when this is nil.
+	onStep func(index int)
 }
 
 func (a *scriptActions) Guard(step int, op string) error {
@@ -391,6 +513,19 @@ func (a *scriptActions) Drag(ctx context.Context, fx, fy, tx, ty float64, button
 		return err
 	}
 	return a.srv.Desktop.DragFromTo(ctx, sfx, sfy, stx, sty, platformButton(button), 0)
+}
+
+// DragRelative is the delta form, which is the only one a captured pointer acts on.
+func (a *scriptActions) DragRelative(ctx context.Context, dx, dy int, hold *script.Hold) error {
+	h := platform.Hold{Button: platform.ButtonLeft}
+	if hold != nil {
+		if hold.Button != "" {
+			h = platform.Hold{Button: platform.MouseButton(hold.Button)}
+		} else if hold.Keys != "" {
+			h = platform.Hold{Keys: hold.Keys}
+		}
+	}
+	return a.srv.Desktop.DragRelative(ctx, dx, dy, h, 0)
 }
 
 func (a *scriptActions) Scroll(ctx context.Context, x, y float64, delta int) error {
@@ -448,6 +583,13 @@ func platformButton(name string) platform.MouseButton {
 		return platform.ButtonMiddle
 	}
 	return platform.ButtonLeft
+}
+
+// StepStarting runs the per-step bracket: the frame burst, when the step asked for one.
+func (a *scriptActions) StepStarting(index int) {
+	if a.onStep != nil {
+		a.onStep(index)
+	}
 }
 
 func (a *scriptActions) ReleaseHeld() []string {

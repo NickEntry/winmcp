@@ -66,6 +66,7 @@ func TestMCPEndToEnd(t *testing.T) {
 		"emergency_status", "emergency_resume", "capabilities",
 		"unexpected_inputs", "list_windows", "screenshot_window",
 		"script_save", "script_list", "script_get", "script_delete", "script_frames",
+		"update_check", "update_apply",
 	}
 	for _, name := range want {
 		tool, ok := got[name]

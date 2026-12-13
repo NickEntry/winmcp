@@ -107,6 +107,8 @@ func run() error {
 		forceStdio = flag.Bool("stdio", false, "serve MCP over stdin even when no client is piping into us")
 		forceRes   = flag.Bool("resident", false, "run the control panel and hotkeys without an MCP client")
 		newToken   = flag.Bool("new-token", false, "generate a fresh MCP token, save it and exit")
+		elevate    = flag.Bool("elevate", false, "relaunch elevated (UAC) if not already an administrator, and exit this copy")
+		noElevate  = flag.Bool("no-elevate", false, "never ask for elevation, even when input to elevated windows would be silently dropped")
 	)
 	flag.Parse()
 
@@ -123,6 +125,39 @@ func run() error {
 	// client sees it in its log and ignores it.
 	if !*printCaps {
 		fmt.Fprintf(os.Stderr, "winmcp %s (built %s)\n", version, buildStamp)
+	}
+
+	// ---- elevation ----
+
+	// A lower-integrity process cannot click an elevated window: Windows accepts the input
+	// and discards it, so a game with an anti-cheat driver gets screenshots that work and
+	// clicks that do nothing. That is the most confusing failure this program has, and the
+	// only fix is to be elevated.
+	//
+	// It is not automatic. A UAC prompt is a modal interruption, and an MCP client may
+	// reconnect many times; prompting on every start would be unusable. So it happens when
+	// asked for (--elevate), or once on a first run that looks like a person starting it,
+	// and never when --no-elevate is given.
+	if platform.NeedsElevationPrompt(*elevate, *noElevate, *printCaps || *showVer) {
+		// Recorded before the prompt: a declined dialog and a crash mid-prompt both leave
+		// the question answered, and re-asking on every start is what this avoids.
+		if err := platform.MarkElevationAsked(); err != nil {
+			fmt.Fprintf(os.Stderr, "winmcp: could not record the elevation decision: %v\n", err)
+		}
+		if err := platform.RelaunchElevated(os.Args[1:]); err != nil {
+			if errors.Is(err, platform.ErrElevationDeclined) {
+				// Declining is an answer, not a bug. Say what it costs and carry on at the
+				// current integrity level rather than refusing to start.
+				fmt.Fprintln(os.Stderr, "winmcp: elevation declined; running unelevated. "+
+					"Input sent to an elevated window will be silently discarded — screenshots still work.")
+			} else {
+				fmt.Fprintf(os.Stderr, "winmcp: could not relaunch elevated: %v\nrunning unelevated.\n", err)
+			}
+		} else {
+			// The elevated copy is starting. This one must exit, or two servers will drive
+			// the same pointer.
+			return nil
+		}
 	}
 
 	// ---- config ----
@@ -247,6 +282,9 @@ func run() error {
 
 	server := tools.New(desktop, state)
 	server.Config = adaptSettings(mgr)
+	// What update_check compares against. The same value that goes into the version
+	// resource, so "what this build says about itself" has one answer.
+	server.Version = version
 	// The script library lives beside the config, not inside it: the config holds
 	// settings and the library holds user data, and one file would make "reset my
 	// settings" and "lose my scripts" the same action.

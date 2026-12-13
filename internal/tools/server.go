@@ -107,6 +107,11 @@ type Server struct {
 	last        coord.Plan
 	have        bool
 
+	// Version is what this build reports, used by update_check to compare against the
+	// published release. Empty means the caller did not set it, and the check says so
+	// rather than comparing against "dev".
+	Version string
+
 	// Scripts is the saved-script library. Nil means the feature is off, which is what a
 	// build without a config path looks like.
 	Scripts *scriptlib.Store
@@ -863,6 +868,44 @@ state 取值：running | done | failed | aborted。
 	}, s.Capabilities)
 
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "update_check",
+		Title: "检查更新",
+		Description: `问 GitHub 有没有比当前更新的版本。**只读，不下载、不改任何文件。**
+
+参数：无。
+
+返回：current（本机版本）、latest（最新发布版）、update_available、release_url、published_at、updater_found、updater_path、note。
+
+说明：检查失败时 note 会说明原因，而且**「查不到」不等于「已是最新」**——这两种情况在返回里分得开。
+
+必读的坑：
+- 需要联网。离线或 GitHub 不可达时会返回 note 说明，不是工具错误。
+- 只比较版本号，不校验签名。
+- 要真正安装得用 update_apply，而且它要求 confirm=true。`,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, s.UpdateCheck)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:  "update_apply",
+		Title: "安装更新",
+		Description: `启动 update.exe，把 winmcp.exe 换成新版本。
+
+参数：
+- confirm（必填）：**必须是 true**。不传就只拒绝并说明会发生什么，不改任何东西。
+- restart（可选）：换完之后启动新版本。
+
+返回：started、command、note。
+
+**这个操作会结束当前服务。** 因为 Windows 不允许覆盖正在运行的 exe，所以流程是：启动 update.exe → 本进程退出 → update.exe 等文件释放 → 换掉 → （可选）启动新版。
+
+必读的坑：
+- 旧的 exe 会保留成 winmcp.exe.old，出问题可以换回去。
+- 要求 update.exe 和 winmcp.exe 在同一个目录。不在就报错，让你手动下载。
+- 装到 Program Files 这类需要管理员权限的目录时，update.exe 也得是管理员运行。`,
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+	}, s.UpdateApply)
+
+	mcp.AddTool(srv, &mcp.Tool{
 		Name:  "unexpected_inputs",
 		Title: "预期外的输入",
 		Description: `报告自上次工具调用以来，检测到的「不是本程序发的」输入。
@@ -1612,8 +1655,9 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 			"emergency_status", "emergency_resume", "capabilities", "unexpected_inputs",
 			"list_windows", "screenshot_window",
 			"script_save", "script_list", "script_get", "script_delete", "script_frames",
+			"update_check", "update_apply",
 		},
-		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames"},
+		ReadOnlyTools: []string{"screenshot", "list_monitors", "get_cursor", "keys_held", "script_status", "emergency_status", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames", "update_check"},
 		Limits: LimitsCaps{
 			CapturesUAC:            false,
 			CapturesFullscreenApps: "gdi-fallback",
@@ -1624,7 +1668,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
 			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
-			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames"},
+			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames", "update_check"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +
 					"action=commit and action=cancel are allowed, because releasing Alt is the safe direction and a stuck Alt turns " +

@@ -1013,6 +1013,14 @@ func callByName(t *testing.T, s *Server, name string) error {
 	case "script_frames":
 		_, _, err := s.ScriptFrames(ctx, nil, ScriptStatusIn{})
 		return err
+	case "update_check":
+		// A network call in a test that only checks the declaration. It is expected to
+		// fail offline, and the test only cares that it is not refused by the stop.
+		_, _, err := s.UpdateCheck(ctx, nil, UpdateCheckIn{})
+		return err
+	case "update_apply":
+		_, _, err := s.UpdateApply(ctx, nil, UpdateApplyIn{})
+		return err
 	}
 	t.Fatalf("unknown tool %q", name)
 	return nil

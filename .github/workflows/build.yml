@@ -118,6 +118,17 @@ jobs:
       # winmcp.exe: `go build` defaults to the host platform (ubuntu-latest), so the
       # artefact was a linux/amd64 executable that Windows rejects with
       # "this app can't run on your PC". `file` on the published zip shows ELF, not PE32+.
+      # The exe carries no Windows version resource unless one is linked in: -ldflags
+      # writes a string into the program's own memory, which Windows never reads. Right-
+      # clicking the binary and choosing Properties > Details showed every field blank,
+      # and nothing could read the version of an exe it was not running — which an updater
+      # has to do. The generator writes a COFF object the linker picks up automatically.
+      - name: draw the icon
+        run: go run ./scripts/icon -o winmcp.ico
+
+      - name: embed the version resource and the icon
+        run: go run ./scripts/versioninfo -version "${{ steps.v.outputs.version }}" -arch ${{ matrix.goarch }} -icon winmcp.ico -o rsrc_windows_${{ matrix.goarch }}.syso
+
       - name: build
         env:
           GOOS: windows
@@ -126,6 +137,26 @@ jobs:
           go build -trimpath \
             -ldflags "-s -w -X main.version=${{ steps.v.outputs.version }} -X main.buildStamp=$(date -u +%Y%m%d-%H%M%S)" \
             -o winmcp${{ matrix.suffix }}.exe .
+
+      # The updater is a separate binary because Windows locks a running executable: the
+      # server starts update.exe, exits, and the updater swaps the file. It ships in the
+      # same zip so it lands beside winmcp.exe, which is where the server looks for it.
+      # The updater gets the same icon and a version of its own, so a person looking at the
+      # folder can tell the two binaries apart.
+      - name: embed the updater's resources
+        run: |
+          go run ./scripts/versioninfo \
+            -version "${{ steps.v.outputs.version }}" \
+            -arch ${{ matrix.goarch }} \
+            -icon winmcp.ico \
+            -o scripts/update/rsrc_windows_${{ matrix.goarch }}.syso
+
+      - name: build the updater
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath -ldflags "-s -w" -o update${{ matrix.suffix }}.exe ./scripts/update
 
       # The build step above is only correct if this passes. Nothing else in this
       # workflow looks at the artefact's format, which is how five releases of ELF
@@ -159,6 +190,7 @@ jobs:
           stage="winmcp-${{ steps.v.outputs.version }}-windows-${{ matrix.goarch }}"
           mkdir -p "$stage"
           mv winmcp${{ matrix.suffix }}.exe "$stage"/
+          mv update${{ matrix.suffix }}.exe "$stage"/update.exe
           cp LICENSE THIRD-PARTY-LICENSES.md README.md SECURITY.md "$stage"/
           # A hash file so a download can be checked without trusting the release page.
           (cd "$stage" && sha256sum winmcp${{ matrix.suffix }}.exe > winmcp.exe.sha256)

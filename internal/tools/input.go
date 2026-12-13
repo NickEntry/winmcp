@@ -15,6 +15,7 @@ import (
 
 // MouseMoveIn are the parameters of mouse_move.
 type MouseMoveIn struct {
+	CaptureFrames
 	X          float64 `json:"x" jsonschema:"x coordinate; by default on the last screenshot's image"`
 	Y          float64 `json:"y" jsonschema:"y coordinate; by default on the last screenshot's image"`
 	CoordSpace string  `json:"coord_space,omitempty" jsonschema:"\"model\" (default, coordinates on the last screenshot) or \"screen\" (physical pixels)"`
@@ -81,6 +82,7 @@ func (s *Server) MouseMove(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 
 // MouseClickIn are the parameters of mouse_click.
 type MouseClickIn struct {
+	CaptureFrames
 	// X and Y are pointers so that leaving them out means "where the pointer already
 	// is" rather than "the top-left corner". In a game with the pointer captured, that
 	// difference is the whole tool: there is no cursor to aim at, and a coordinate click
@@ -220,6 +222,7 @@ func (s *Server) MouseClick(ctx context.Context, _ *mcp.CallToolRequest, in Mous
 
 // MouseDragIn are the parameters of mouse_drag.
 type MouseDragIn struct {
+	CaptureFrames
 	// Absolute form: from_x/from_y and to_x/to_y.
 	FromX float64 `json:"from_x,omitempty" jsonschema:"x of the press point (absolute form)"`
 	FromY float64 `json:"from_y,omitempty" jsonschema:"y of the press point (absolute form)"`
@@ -368,6 +371,7 @@ func (s *Server) MouseDrag(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 
 // MouseScrollIn are the parameters of mouse_scroll.
 type MouseScrollIn struct {
+	CaptureFrames
 	X          float64 `json:"x" jsonschema:"x of the point to scroll over"`
 	Y          float64 `json:"y" jsonschema:"y of the point to scroll over"`
 	Delta      int     `json:"delta" jsonschema:"wheel notches; positive scrolls up (away from you), negative scrolls down"`
@@ -403,6 +407,7 @@ func (s *Server) MouseScroll(ctx context.Context, _ *mcp.CallToolRequest, in Mou
 
 // TypeTextIn are the parameters of type_text.
 type TypeTextIn struct {
+	CaptureFrames
 	Text string `json:"text" jsonschema:"the string to type; any script, including Chinese and emoji"`
 }
 
@@ -445,6 +450,7 @@ func (s *Server) TypeText(ctx context.Context, _ *mcp.CallToolRequest, in TypeTe
 
 // PressKeyIn are the parameters of press_key.
 type PressKeyIn struct {
+	CaptureFrames
 	Key string `json:"key" jsonschema:"one chord, e.g. \"ctrl+shift+esc\", \"alt+f4\", \"enter\", \"win+r\"" `
 }
 

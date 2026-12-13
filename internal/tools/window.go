@@ -76,6 +76,7 @@ func matchesFold(s, sub string) bool {
 
 // ScreenshotWindowIn selects a window and how to render it.
 type ScreenshotWindowIn struct {
+	CaptureFrames
 	// ID is the window handle from list_windows. Required.
 	ID uint64 `json:"id" jsonschema:"the window id from list_windows. Handles are only valid while the window lives, so list first if it fails"`
 	// Downscale is the longest edge of the returned image; omit for the configured

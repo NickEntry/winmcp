@@ -39,6 +39,7 @@ const (
 
 // MouseMoveRelativeIn are the parameters of mouse_move_relative.
 type MouseMoveRelativeIn struct {
+	CaptureFrames
 	DX *int `json:"dx,omitempty" jsonschema:"horizontal delta in pixels, positive is right. Cannot be combined with direction"`
 	DY *int `json:"dy,omitempty" jsonschema:"vertical delta in pixels, positive is down. Cannot be combined with direction"`
 

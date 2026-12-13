@@ -232,6 +232,12 @@ func (f *fakeDesktop) SampleInput(label string) watch.Sample {
 
 func (f *fakeDesktop) Close() error { return nil }
 
+func (f *fakeDesktop) captureCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.captureArgs)
+}
+
 func (f *fakeDesktop) writeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1109,3 +1115,6 @@ func fptr(v float64) *float64 { return &v }
 
 // iptr helpers for the optional delta fields.
 func iptr(v int) *int { return &v }
+
+// errTestCapture stands in for a capture that failed.
+var errTestCapture = errors.New("test: capture failed")

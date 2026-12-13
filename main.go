@@ -293,6 +293,10 @@ func run() error {
 	// Bracket every tool call with an input sample. Registered after the tools so it
 	// wraps them all; it only reacts to tools/call.
 	srv.AddReceivingMiddleware(server.InputWatchMiddleware())
+	// The frame burst sits inside the input sampler: it starts before the action and stops
+	// when the action returns, and the note about unexpected input still describes the
+	// whole call.
+	srv.AddReceivingMiddleware(server.FrameCaptureMiddleware())
 
 	// ---- network MCP endpoint ----
 

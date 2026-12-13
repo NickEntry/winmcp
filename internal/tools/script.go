@@ -151,6 +151,7 @@ func (j *job) snapshot() Status {
 
 // ScriptRunIn is one script.
 type ScriptRunIn struct {
+	CaptureFrames
 	// Name is for the log and the status reply.
 	Name  string        `json:"name,omitempty" jsonschema:"a label for this script, shown in status and the log"`
 	Steps []script.Step `json:"steps" jsonschema:"the ordered actions; every step is checked against the emergency stop before it runs"`

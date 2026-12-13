@@ -805,6 +805,15 @@ state 取值：running | done | failed | aborted。
 - **长操作之前先确认前台对不对**：script_run、mouse_drag、type_text 这类一次做很多事的，开始前先截图确认。做错方向的代价比多截一张图大。
 - 人可能在你操作中途接手。「keys_held」 和 「get_cursor」 是低成本的自检：前者看有没有键卡住，后者看指针是不是你放的那里。
 
+**什么时候该用 capture_frames（操作工具都带这个参数）。**
+有些反馈只存在不到一秒：长按开始时的提示条、控件变成可用时闪一下的高亮、点了没反应时那句「为什么不能点」。操作做完再截图，这些已经消失了，于是很容易得出「没反应」的结论——而它其实反应过。
+
+- 在游戏里测长按、蓄力、持续按住这类操作时，用它。
+- 测一个按钮或控件到底有没有生效时，用它。比如有些游戏选队伍：不选人就不能开始，点了「开始」没反应，是因为条件没满足。多帧能看见那句提示，单帧只能看见一个没动的界面。
+- 反过来：**如果多帧里一点变化都没有，那才是真的没反应。** 这时可以放心地说「点了没效果」，而不是怀疑自己看漏了。
+
+代价是每帧一张图、各自算 token，所以默认关着。用 3~6 帧、间隔 100ms 通常就够；看不到再加大。
+
 **输入检测是怎么做的，以及它测不到什么。**
 每次工具调用前后各读一次「最后一次输入的时间」和「指针位置」，落在本程序 SendInput 时间区间里的算自己的，其余算别人的。**没有装钩子，也没有定时轮询**——只在调用边界读，空闲时一次都不读。用的都是文档化的只读接口（GetLastInputInfo、GetCursorPos、GetTickCount），不是 SetWindowsHookEx。
 
@@ -905,6 +914,7 @@ func (s *Server) UnexpectedInputs(ctx context.Context, _ *mcp.CallToolRequest, _
 
 // ScreenshotIn are the parameters of the screenshot tool.
 type ScreenshotIn struct {
+	CaptureFrames
 	MonitorIndex *int   `json:"monitor_index,omitempty" jsonschema:"which display to capture, from list_monitors; omit for the primary"`
 	Downscale    *int   `json:"downscale,omitempty" jsonschema:"longest edge of the returned image in pixels; omit for 1280, which is where vision models are most accurate; 0 keeps native size"`
 	Backend      string `json:"backend,omitempty" jsonschema:"capture route: \"auto\" (default), \"dxgi\" (Desktop Duplication) or \"gdi\" (BitBlt); auto falls back to gdi when duplication is unavailable"`

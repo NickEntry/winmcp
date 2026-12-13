@@ -82,6 +82,7 @@ func (s *Server) Buttons() *heldButtons {
 
 // MouseDownIn are the parameters of mouse_down.
 type MouseDownIn struct {
+	CaptureFrames
 	Button string `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
 }
 
@@ -111,6 +112,7 @@ func (s *Server) MouseDown(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 
 // MouseUpIn are the parameters of mouse_up.
 type MouseUpIn struct {
+	CaptureFrames
 	Button string `json:"button,omitempty" jsonschema:"the button to release; omit for left"`
 }
 

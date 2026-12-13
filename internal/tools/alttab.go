@@ -21,6 +21,7 @@ type altTabState struct {
 
 // AltTabIn selects what to do.
 type AltTabIn struct {
+	CaptureFrames
 	Action string `json:"action" jsonschema:"open = hold Alt and press Tab to show the switcher; next = press Tab again while Alt is held; commit = release Alt and switch; cancel = Escape then release Alt"`
 	Times  int    `json:"times,omitempty" jsonschema:"how many Tab presses in this call; default 1. Pressing Tab N times moves N entries forward in the switcher"`
 	// Reverse steps backwards, i.e. Alt+Shift+Tab. Without it, overshooting by one entry

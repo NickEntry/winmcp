@@ -15,6 +15,7 @@ import (
 
 // KeyDownIn are the parameters of key_down.
 type KeyDownIn struct {
+	CaptureFrames
 	Key string `json:"key" jsonschema:"one chord to hold down, e.g. \"w\", \"shift+w\", \"ctrl\". It stays down until key_up, a script ends, or the emergency stop fires"`
 }
 
@@ -72,6 +73,7 @@ func (s *Server) KeyDown(ctx context.Context, _ *mcp.CallToolRequest, in KeyDown
 
 // KeyUpIn are the parameters of key_up.
 type KeyUpIn struct {
+	CaptureFrames
 	Key string `json:"key" jsonschema:"the chord to release, spelled as it was held"`
 }
 

@@ -100,8 +100,12 @@ type Server struct {
 	// plans caches the last plan per monitor so a mouse call can be given model
 	// coordinates even if the caller lost the screenshot metadata.
 	plans map[int]coord.Plan
-	last  coord.Plan
-	have  bool
+	// windowPlans holds window captures, keyed by the window's class name. They are kept
+	// apart from the display plans because the two describe pictures with different
+	// origins, and mixing them shifts every click.
+	windowPlans map[string]coord.Plan
+	last        coord.Plan
+	have        bool
 
 	// Scripts is the saved-script library. Nil means the feature is off, which is what a
 	// build without a config path looks like.
@@ -118,11 +122,12 @@ type Server struct {
 // New builds a server.
 func New(d platform.Desktop, st *safety.State) *Server {
 	return &Server{
-		Desktop: d,
-		State:   st,
-		Logf:    func(string, ...any) {},
-		plans:   map[int]coord.Plan{},
-		Watch:   watch.New(),
+		Desktop:     d,
+		State:       st,
+		Logf:        func(string, ...any) {},
+		plans:       map[int]coord.Plan{},
+		windowPlans: map[string]coord.Plan{},
+		Watch:       watch.New(),
 	}
 }
 
@@ -1306,15 +1311,31 @@ func tilesLegend(tiles []platform.Tile) string {
 }
 
 // rememberPlan caches a plan for later coordinate conversion.
+//
+// A window capture's plan does NOT become "the last plan". That plan maps a picture of one
+// window, whose origin is somewhere on the screen; the display plan maps a picture of the
+// whole screen, whose origin is the screen's. Overwriting the latter with the former means
+// the next default coord_space="model" call adds the window's origin to a coordinate that
+// was already a screen pixel — and every click lands shifted by however far the window is
+// from the top-left corner.
+//
+// This was the second half of the "window captures are off" bug: a window capture poisoned
+// the plan that the display capture had established.
 func (s *Server) rememberPlan(p coord.Plan) {
 	if p.NativeW <= 0 || p.ScaledW <= 0 {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.DisplayIndex < 0 {
+		// A window plan is kept apart, under its own key, for a caller that explicitly
+		// names the window. It never becomes the default.
+		s.windowPlans[p.DeviceName] = p
+		return
+	}
 	s.plans[p.DisplayIndex] = p
 	s.last = p
 	s.have = true
-	s.mu.Unlock()
 }
 
 // planFor returns the plan a coordinate conversion should use.

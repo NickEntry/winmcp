@@ -49,6 +49,7 @@ type fakeDesktop struct {
 	windowErr        error
 	windowsErr       error
 	windowCaptureIDs []uint64
+	lastWindowEdge   int
 
 	// inputTick and cursorPos are what SampleInput reports. Defaults describe a
 	// machine nobody is touching.
@@ -161,6 +162,7 @@ func (f *fakeDesktop) Windows(context.Context) ([]platform.Window, error) {
 func (f *fakeDesktop) CaptureWindow(_ context.Context, req platform.WindowCaptureRequest) (*platform.Shot, error) {
 	f.mu.Lock()
 	f.windowCaptureIDs = append(f.windowCaptureIDs, req.ID)
+	f.lastWindowEdge = req.MaxEdge
 	shot, err := f.windowShot, f.windowErr
 	f.mu.Unlock()
 	if err != nil {
@@ -170,6 +172,15 @@ func (f *fakeDesktop) CaptureWindow(_ context.Context, req platform.WindowCaptur
 		return nil, errors.New("no window shot configured")
 	}
 	return shot, nil
+}
+
+func (f *fakeDesktop) lastWindowMaxEdge() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.windowCaptureIDs) == 0 {
+		return -1
+	}
+	return f.lastWindowEdge
 }
 
 func (f *fakeDesktop) DragRelative(_ context.Context, dx, dy int, hold platform.Hold, _ int) error {
@@ -306,6 +317,7 @@ type fixedSettings struct {
 	stop, resume   string
 	stopC, resumeC keyspec.Chord
 	downscale      int
+	scale          string
 	backend        string
 	monitorIndex   int
 }
@@ -323,6 +335,7 @@ func (f fixedSettings) Values() SettingsSnapshot {
 		StopHotkey:   f.stop,
 		ResumeHotkey: f.resume,
 		Downscale:    d,
+		Scale:        f.scale,
 		Backend:      b,
 		MonitorIndex: f.monitorIndex,
 	}

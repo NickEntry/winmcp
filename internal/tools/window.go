@@ -82,6 +82,12 @@ type ScreenshotWindowIn struct {
 	// Downscale is the longest edge of the returned image; omit for the configured
 	// default, 0 for native size.
 	Downscale *int `json:"downscale,omitempty" jsonschema:"longest edge of the returned image; omit for the configured default, 0 for native size"`
+	// Scale is the fraction of the window's own size, matching screenshot's parameter.
+	//
+	// It exists so the two capture tools can be made to agree. Without it a caller that
+	// set 1/2 for screenshots got a window capture at full size, and a coordinate carried
+	// from one picture to the other was wrong by the ratio.
+	Scale *string `json:"scale,omitempty" jsonschema:"fraction of the window's own size: \"1\", \"3/4\", \"1/2\" or \"1/4\". Matches screenshot's scale, so two captures can be compared without remembering which was shrunk how much"`
 }
 
 // ScreenshotWindowOut describes the capture.
@@ -103,15 +109,62 @@ type ScreenshotWindowOut struct {
 	Warning string `json:"warning,omitempty"`
 }
 
+// windowByID finds a window in the current list.
+//
+// The capture needs the window's size before it can decide how much to shrink, and the
+// only way to know that is to look it up. Doing it here also means a dead handle is
+// reported before any capture work starts.
+func (s *Server) windowByID(ctx context.Context, id uint64) (platform.Window, error) {
+	wins, err := s.Desktop.Windows(ctx)
+	if err != nil {
+		return platform.Window{}, err
+	}
+	for _, w := range wins {
+		if w.ID == id {
+			return w, nil
+		}
+	}
+	return platform.Window{}, fmt.Errorf("window %#x is not in the list any more (handles are only valid while the window lives; list windows again)", id)
+}
+
 // ScreenshotWindow captures one window.
 func (s *Server) ScreenshotWindow(ctx context.Context, _ *mcp.CallToolRequest, in ScreenshotWindowIn) (*mcp.CallToolResult, ScreenshotWindowOut, error) {
 	if in.ID == 0 {
 		return nil, ScreenshotWindowOut{}, fmt.Errorf("id is required; call list_windows to get one")
 	}
+	// The same resolution rules as screenshot, because two tools that disagree about how
+	// much to shrink produce two pictures at different pixel densities. A caller moving
+	// between them then has to remember which is which, and the one time it forgets every
+	// coordinate is off by the ratio.
+	//
+	// This was the actual bug behind "window captures are off by a mile": screenshot
+	// honoured the configured scale and this did not, so on a 1/2 configuration the
+	// display capture came back at 960x540 and the window capture at 1266x853.
 	cfg := s.settings()
-	maxEdge := cfg.Downscale
-	if in.Downscale != nil {
+	win, err := s.windowByID(ctx, in.ID)
+	if err != nil {
+		return nil, ScreenshotWindowOut{}, err
+	}
+
+	maxEdge := 0
+	switch {
+	case in.Downscale != nil:
 		maxEdge = *in.Downscale
+	case in.Scale != nil:
+		sc, err := platform.ParseScale(*in.Scale)
+		if err != nil {
+			return nil, ScreenshotWindowOut{}, err
+		}
+		maxEdge = sc.LongEdge(win.W, win.H)
+	case cfg.Scale != "":
+		if sc, err := platform.ParseScale(cfg.Scale); err == nil {
+			// A fraction of the WINDOW, not of the screen: the window is the picture.
+			maxEdge = sc.LongEdge(win.W, win.H)
+		} else {
+			maxEdge = cfg.Downscale
+		}
+	default:
+		maxEdge = cfg.Downscale
 	}
 	if maxEdge < 0 {
 		return nil, ScreenshotWindowOut{}, fmt.Errorf("downscale=%d is negative; pass 0 for native size or a positive longest edge", maxEdge)
@@ -154,8 +207,19 @@ func (s *Server) ScreenshotWindow(ctx context.Context, _ *mcp.CallToolRequest, i
 
 	summary := fmt.Sprintf("%s · 本图 %dx%d · 窗口在屏幕 (%d,%d) 起 · scale %.3f · 后端 %s",
 		shot.MonitorName, shot.Width, shot.Height, shot.Bounds[0], shot.Bounds[1], scale, shot.Backend)
-	summary += "\n坐标：图上的 (x,y) 加上窗口原点就是屏幕像素——" +
-		fmt.Sprintf("屏幕 = (%d + x, %d + y)。", shot.Bounds[0], shot.Bounds[1])
+
+	// The coordinates, spelled out rather than left as an addition to perform.
+	//
+	// A summary that says "screen = (224 + x, 104 + y)" asks the caller to do arithmetic
+	// with two numbers from two different places, and a caller that skips it — or applies
+	// it twice — lands somewhere plausible and wrong. Giving the finished numbers removes
+	// the chance.
+	ox, oy := shot.Bounds[0], shot.Bounds[1]
+	summary += fmt.Sprintf("\n坐标：图上的 (x,y) 就是屏幕 (%d+x, %d+y)。中心点是屏幕 (%d,%d)。",
+		ox, oy, ox+shot.Width/2, oy+shot.Height/2)
+	summary += "\n**这张图的坐标只对这张图有效。** 它和 screenshot 的坐标系不是一回事：" +
+		"screenshot 的原点是屏幕左上角，这张的原点是窗口左上角。" +
+		"用 mouse_* 时要么加窗口原点后传 coord_space=\"screen\"，要么先调一次 screenshot 让默认坐标空间回到全屏。"
 	if shot.Note != "" {
 		summary += "\n" + shot.Note
 	}

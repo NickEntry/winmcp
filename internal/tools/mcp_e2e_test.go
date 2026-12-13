@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -289,4 +290,74 @@ func contentTypes(res *mcp.CallToolResult) string {
 func humanizeDistance(ax, ay, bx, by int) int {
 	dx, dy := ax-bx, ay-by
 	return int(math.Round(math.Hypot(float64(dx), float64(dy))))
+}
+
+// A tool description that names another tool must name one that exists.
+//
+// The descriptions cross-reference each other constantly — "use screenshot for that",
+// "see unexpected_inputs" — and a stale name sends a model to call something that is not
+// there. That failure is invisible in every other test: the description is just a string.
+func TestDescriptionsOnlyNameRealTools(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	s.Register(srv)
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "0"}, nil)
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		t.Fatalf("connecting the server: %v", err)
+	}
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("connecting the client: %v", err)
+	}
+	defer session.Close()
+
+	list, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("listing tools: %v", err)
+	}
+	real := make(map[string]bool, len(list.Tools))
+	for _, tool := range list.Tools {
+		real[tool.Name] = true
+	}
+
+	// Names that appear in descriptions as tool references. A backtick-quoted or bare
+	// snake_case identifier is the shape these take.
+	ident := regexp.MustCompile(`\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b`)
+	// Words that look like identifiers but are parameters, not tools.
+	notTools := map[string]bool{
+		"model_x": true, "model_y": true, "coord_space": true, "monitor_index": true,
+		"landing_jitter": true, "duration_ms": true, "show_cursor": true,
+		"cursor_mark": true, "cursor_zoom": true, "cursor_inset": true,
+		"cursor_zoom_scale": true, "coord_space_screen": true, "window_id": true,
+		"image_width": true, "image_height": true, "native_width": true,
+		"native_height": true, "screen_x": true, "screen_y": true,
+		"from_x": true, "from_y": true, "to_x": true, "to_y": true,
+		"hold_ms": true, "clicks_total": true, "step_count": true,
+		"saved_at": true, "updated_at": true, "first_at": true, "last_at": true,
+		"span_ms": true, "during_call": true, "pointer_locked": true,
+		"clip_width": true, "clip_height": true, "centred_hint": true,
+		"alt_tab_cleared": true, "keys_held": true, "alt_held": true,
+		"tabs_total": true, "front_window": true, "next_step": true,
+		"class_name": true, "app_name": true, "include_hidden": true,
+		"was_held": true, "held_now": true, "not_modified": true,
+		// Error codes and status values, not tools.
+		"emergency_stopped": true, "running_other": true, "no_screenshot": true,
+	}
+	for _, tool := range list.Tools {
+		for _, name := range ident.FindAllString(tool.Description, -1) {
+			if real[name] || notTools[name] {
+				continue
+			}
+			// Only complain about names that look like tool references: a word with an
+			// underscore that is not a known parameter and not a registered tool.
+			if strings.HasPrefix(name, "script_") || strings.HasPrefix(name, "mouse_") ||
+				strings.HasPrefix(name, "key_") || strings.HasPrefix(name, "emergency_") ||
+				strings.HasPrefix(name, "screenshot") || name == "screenshot" {
+				t.Errorf("tool %q refers to %q, which is not a registered tool", tool.Name, name)
+			}
+		}
+	}
 }

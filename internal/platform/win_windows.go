@@ -47,6 +47,10 @@ var (
 	// GetCursorInfo reports whether the cursor is showing and whether the system has
 	// suppressed it. A read: nothing installed, nothing injected.
 	procGetCursorInfo = user32.NewProc("GetCursorInfo")
+	// GetClipCursor reports the rectangle the pointer is confined to. It is how an
+	// application that took the pointer is detected: it calls ClipCursor, and the system
+	// remembers. A read: nothing installed, nothing changed.
+	procGetClipCursor = user32.NewProc("GetClipCursor")
 	// GetTickCount comes from kernel32, and is the clock SendInput's effects are
 	// stamped with, so a send can be bracketed and attributed.
 	procGetTickCount = kernel32.NewProc("GetTickCount")
@@ -94,6 +98,7 @@ var requiredProcs = []struct {
 	{"user32.dll", "MapVirtualKeyW", procMapVirtualKeyW},
 	{"user32.dll", "GetLastInputInfo", procGetLastInputInfo},
 	{"user32.dll", "GetCursorInfo", procGetCursorInfo},
+	{"user32.dll", "GetClipCursor", procGetClipCursor},
 	{"kernel32.dll", "GetTickCount", procGetTickCount},
 }
 

@@ -29,7 +29,7 @@ func TestDragRelativeReachesTheBackendAsADelta(t *testing.T) {
 	} else if !out.Relative {
 		t.Error("the reply does not say the drag was relative")
 	}
-	if got := fd.allWrites(); !strings.Contains(got, "dragrel(300,-120,left)") {
+	if got := fd.allWrites(); !strings.Contains(got, "dragrel(300,-120,left button)") {
 		t.Errorf("backend writes = %q, want a relative drag of (300,-120)", got)
 	}
 	// And nothing absolute must have been sent: mixing the two is what made the original
@@ -91,3 +91,63 @@ func TestIgnoredDragNamesTheRelativeForm(t *testing.T) {
 		t.Error("the underlying ErrDragIgnored is not wrapped")
 	}
 }
+
+// A drag is a shape of gesture, not a mouse action: holding the right button and moving
+// turns a camera in one editor, the middle button pans in the same one, and a keyboard
+// chord is the same shape again.
+func TestDragHoldCanBeAButtonOrAChord(t *testing.T) {
+	cases := []struct {
+		name string
+		in   MouseDragIn
+		want string
+	}{
+		{"explicit right button", MouseDragIn{DX: intp(100), Hold: &HoldIn{Button: "right"}}, "right button"},
+		{"middle button", MouseDragIn{DX: intp(100), Hold: &HoldIn{Button: "middle"}}, "middle button"},
+		{"keyboard chord", MouseDragIn{DX: intp(100), Hold: &HoldIn{Keys: "ctrl"}}, "ctrl"},
+		{"shift+alt chord", MouseDragIn{DX: intp(100), Hold: &HoldIn{Keys: "shift+alt"}}, "shift+alt"},
+		{"shorthand button", MouseDragIn{DX: intp(100), Button: "right"}, "right button"},
+		{"omitted means left", MouseDragIn{DX: intp(100)}, "left button"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, fd, _ := newTestServer(t)
+			_, out, err := s.MouseDrag(context.Background(), nil, c.in)
+			if err != nil {
+				t.Fatalf("drag: %v", err)
+			}
+			if out.Hold != c.want {
+				t.Errorf("hold = %q, want %q", out.Hold, c.want)
+			}
+			if got := fd.allWrites(); !strings.Contains(got, "dragrel(100,0,"+c.want+")") {
+				t.Errorf("backend writes = %q, want a drag holding %s", got, c.want)
+			}
+		})
+	}
+}
+
+// Two answers to the same question must be refused, not silently resolved.
+func TestDragHoldConflictsAreRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		in   MouseDragIn
+		want string
+	}{
+		{"hold and button", MouseDragIn{DX: intp(10), Hold: &HoldIn{Button: "right"}, Button: "left"}, "not both"},
+		{"button and keys in hold", MouseDragIn{DX: intp(10), Hold: &HoldIn{Button: "right", Keys: "ctrl"}}, "not both"},
+		{"empty hold", MouseDragIn{DX: intp(10), Hold: &HoldIn{}}, "empty"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _ := newTestServer(t)
+			_, _, err := s.MouseDrag(context.Background(), nil, c.in)
+			if err == nil {
+				t.Fatalf("%s was accepted", c.name)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("the refusal does not say %q: %v", c.want, err)
+			}
+		})
+	}
+}
+
+func intp(n int) *int { return &n }

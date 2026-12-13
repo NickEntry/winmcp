@@ -172,8 +172,8 @@ func (f *fakeDesktop) CaptureWindow(_ context.Context, req platform.WindowCaptur
 	return shot, nil
 }
 
-func (f *fakeDesktop) DragRelative(_ context.Context, dx, dy int, button platform.MouseButton, _ int) error {
-	return f.record(fmt.Sprintf("dragrel(%d,%d,%s)", dx, dy, button))
+func (f *fakeDesktop) DragRelative(_ context.Context, dx, dy int, hold platform.Hold, _ int) error {
+	return f.record(fmt.Sprintf("dragrel(%d,%d,%s)", dx, dy, hold.Describe()))
 }
 
 func (f *fakeDesktop) DragFromTo(_ context.Context, fx, fy, tx, ty int, b platform.MouseButton, steps int) error {

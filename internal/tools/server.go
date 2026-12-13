@@ -860,10 +860,17 @@ type CursorOut struct {
 	// Suppressed is the system withholding the pointer entirely (a touch session, a
 	// desktop with no pointer). Different from hidden by the application.
 	Suppressed bool `json:"suppressed,omitempty"`
-	// Captured is a hint, not a fact: the pointer sits exactly on a monitor's centre,
-	// which is where an application that took the pointer pins it. Nothing was moved
-	// to test it — a screenshot must not change what it is photographing.
-	Captured bool `json:"captured_hint,omitempty"`
+	// Clipped is a fact from GetClipCursor: the pointer is confined to less than the
+	// desktop, which is what an application that took the pointer does.
+	Clipped bool `json:"clipped,omitempty"`
+	// ClipW, ClipH are the size of that confinement. A few pixels across means the
+	// pointer is pinned, which is the strongest form.
+	ClipW int `json:"clip_width,omitempty"`
+	ClipH int `json:"clip_height,omitempty"`
+	// Centred is a hint: the pointer sits on a monitor's centre pixel. On its own it
+	// means very little — a hand resting there looks the same — so it is reported
+	// beside Clipped rather than instead of it.
+	Centred bool `json:"centred_hint,omitempty"`
 }
 
 // Screenshot captures a display and returns it as an image content block.
@@ -1032,7 +1039,10 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 			ModelY:     int(my + 0.5),
 			Visible:    shot.Cursor.Visible,
 			Suppressed: shot.Cursor.Suppressed,
-			Captured:   shot.Cursor.Captured,
+			Clipped:    shot.Cursor.Clipped,
+			ClipW:      shot.Cursor.ClipW,
+			ClipH:      shot.Cursor.ClipH,
+			Centred:    shot.Cursor.Centred,
 		}
 	}
 	if shot.Uniform {
@@ -1080,8 +1090,14 @@ func (s *Server) Screenshot(ctx context.Context, _ *mcp.CallToolRequest, in Scre
 		if out.Cursor.Suppressed {
 			summary += " · 系统抑制了光标（触控会话或无指针桌面）"
 		}
-		if out.Cursor.Captured {
-			summary += " · 位置正好在屏幕中心，像是被应用捕获了（这是推断，没有移动过指针去验证）"
+		if out.Cursor.Clipped {
+			summary += fmt.Sprintf(" · 指针被限制在 %dx%d 的区域内（系统记录的，不是推断）", out.Cursor.ClipW, out.Cursor.ClipH)
+			if out.Cursor.ClipW <= 8 && out.Cursor.ClipH <= 8 {
+				summary += "，基本钉死在一个点上"
+			}
+		}
+		if out.Cursor.Centred {
+			summary += " · 指针正好在屏幕中心（只是位置，不说明被捕获）"
 		}
 		if shot.Zoom != nil {
 			summary += " · 第 2 张图是光标周围的放大图（不影响第 1 张的完整画面）"

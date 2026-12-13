@@ -534,7 +534,19 @@ func (d *desktop) Cursor(context.Context) (Cursor, error) {
 		// than claiming the pointer is hidden and sending a reader hunting for it.
 		c.Visible = true
 	}
-	c.Captured = looksCaptured(x, y)
+	// Two separate answers, because they mean different things.
+	c.Centred = looksCaptured(x, y)
+	if r, ok := clipCursor(); ok {
+		// Compare against the desktop: a clip equal to the whole screen is no clip.
+		scr := screenRect()
+		if r.Left > scr.Left || r.Top > scr.Top || r.Right < scr.Right || r.Bottom < scr.Bottom {
+			c.Clipped = true
+			c.ClipX = int(r.Left)
+			c.ClipY = int(r.Top)
+			c.ClipW = int(r.Right - r.Left)
+			c.ClipH = int(r.Bottom - r.Top)
+		}
+	}
 	return c, nil
 }
 
@@ -778,21 +790,22 @@ func (d *desktop) DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, bu
 	return nil
 }
 
-// DragRelative presses, moves by a delta, and releases.
+// DragRelative holds something down, moves by a delta, and releases it.
 //
-// It exists because DragFromTo cannot work on an application that has captured the
-// pointer. That call positions the pointer absolutely, and a captured pointer ignores
-// absolute positioning: the press and the release still arrive, so the whole gesture
-// degrades into "click where the pointer already is" and reports success. Nothing in the
-// return value says the drag never happened.
+// The delta form exists because DragFromTo cannot work on an application that has
+// captured the pointer: that call positions the pointer absolutely, and a captured
+// pointer ignores absolute positioning. The press and the release still arrive, so the
+// whole gesture degrades into "click where the pointer already is" and reports success.
 //
-// A delta is the only motion such an application understands, which is why this is a
-// separate method rather than a flag on the other one: "drag from A to B" and "drag by
-// (dx,dy)" are different requests, and a captured pointer makes the first one meaningless.
-func (d *desktop) DragRelative(ctx context.Context, dx, dy int, button MouseButton, steps int) error {
-	down, up, err := buttonFlags(button)
-	if err != nil {
-		return err
+// What is held is a Hold rather than a button, because "drag" is a shape of gesture, not
+// a mouse action: one editor turns the camera on the right button, another on the middle,
+// and a third might want a keyboard chord held while the pointer moves.
+func (d *desktop) DragRelative(ctx context.Context, dx, dy int, hold Hold, steps int) error {
+	if hold.Empty() {
+		return fmt.Errorf("nothing to hold: give a mouse button or a key chord. A drag with nothing held is a pointer movement — use MoveRelative for that")
+	}
+	if hold.Button != "" && hold.Keys != "" {
+		return fmt.Errorf("give either a button or a key chord, not both: holding a button and a chord at once is a different gesture than either")
 	}
 	if dx == 0 && dy == 0 {
 		return fmt.Errorf("dx and dy are both 0, which would drag nothing")
@@ -804,16 +817,51 @@ func (d *desktop) DragRelative(ctx context.Context, dx, dy int, button MouseButt
 		steps = 128
 	}
 
-	var dn, u winInput
-	dn.setMouse(winMouseInput{Flags: down})
-	u.setMouse(winMouseInput{Flags: up})
-
-	// Press first, with nothing moved, so the application has a frame in which the
-	// button is down. A press and a move in the same batch is read as a click by
-	// frame-driven applications.
-	if err := sendInputs([]winInput{dn}); err != nil {
-		return err
+	// Press whatever is held. The release is deferred so every error path below lets go:
+	// a drag that fails with a button still down leaves the application in a state the
+	// caller never asked for.
+	var release func() error
+	if hold.Button != "" {
+		down, up, err := buttonFlags(hold.Button)
+		if err != nil {
+			return err
+		}
+		var dn winInput
+		dn.setMouse(winMouseInput{Flags: down})
+		if err := sendInputs([]winInput{dn}); err != nil {
+			return err
+		}
+		release = func() error {
+			var u winInput
+			u.setMouse(winMouseInput{Flags: up})
+			return sendInputs([]winInput{u})
+		}
+	} else {
+		c, err := keyspec.Parse(hold.Keys)
+		if err != nil {
+			return err
+		}
+		mods, main := chordParts(c)
+		downs := make([]winInput, 0, len(mods)+1)
+		for _, m := range mods {
+			downs = append(downs, keyEvent(m, false))
+		}
+		downs = append(downs, keyEvent(main, false))
+		if err := sendInputs(downs); err != nil {
+			return err
+		}
+		release = func() error {
+			ups := make([]winInput, 0, len(mods)+1)
+			// Released in reverse: a modifier let go before the key it modifies turns the
+			// remaining keypress into something else entirely.
+			ups = append(ups, keyEvent(main, true))
+			for i := len(mods) - 1; i >= 0; i-- {
+				ups = append(ups, keyEvent(mods[i], true))
+			}
+			return sendInputs(ups)
+		}
 	}
+
 	stepDelay := DragStepDelay
 	if steps > 32 {
 		stepDelay = (2 * time.Second) / time.Duration(steps)
@@ -825,16 +873,16 @@ func (d *desktop) DragRelative(ctx context.Context, dx, dy int, button MouseButt
 		var in winInput
 		in.setMouse(winMouseInput{Dx: int32(tx - sentX), Dy: int32(ty - sentY), Flags: mouseMove})
 		if err := sendInputs([]winInput{in}); err != nil {
-			_ = sendInputs([]winInput{u})
+			_ = release()
 			return err
 		}
 		sentX, sentY = tx, ty
 		if err := sleepCtx(ctx, stepDelay); err != nil {
-			_ = sendInputs([]winInput{u})
+			_ = release()
 			return err
 		}
 	}
-	return sendInputs([]winInput{u})
+	return release()
 }
 
 // DragStepDelay is the gap between the movement steps of a drag.

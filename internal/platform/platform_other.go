@@ -32,7 +32,7 @@ func (unsupported) ClickAt(context.Context, int, int, MouseButton, int) error {
 func (unsupported) DragFromTo(context.Context, int, int, int, int, MouseButton, int) error {
 	return ErrUnsupported
 }
-func (unsupported) DragRelative(context.Context, int, int, MouseButton, int) error {
+func (unsupported) DragRelative(context.Context, int, int, Hold, int) error {
 	return ErrUnsupported
 }
 func (unsupported) ScrollAt(context.Context, int, int, int) error { return ErrUnsupported }

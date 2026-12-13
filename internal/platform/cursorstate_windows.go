@@ -53,6 +53,35 @@ func monitorCentres() ([]cursorCentre, error) {
 	return out, nil
 }
 
+// clipCursor returns the rectangle the pointer is confined to.
+//
+// The whole virtual screen means "not confined". Anything smaller means an application
+// called ClipCursor, which is what a game does when it takes the pointer — and unlike
+// guessing from the pointer's position, this is the system's own record of it.
+func clipCursor() (winRect, bool) {
+	var r winRect
+	res, _, _ := procGetClipCursor.Call(uintptr(unsafe.Pointer(&r)))
+	if res == 0 {
+		return winRect{}, false
+	}
+	return r, true
+}
+
+// screenRect returns the virtual desktop's rectangle.
+func screenRect() winRect {
+	const (
+		smXScreen  = 76
+		smYScreen  = 77
+		smCXScreen = 78
+		smCYScreen = 79
+	)
+	x, _, _ := procGetSystemMetrics.Call(smXScreen)
+	y, _, _ := procGetSystemMetrics.Call(smYScreen)
+	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
+	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
+	return winRect{Left: int32(x), Top: int32(y), Right: int32(x + w), Bottom: int32(y + h)}
+}
+
 // cursorState reports whether the cursor is showing, whether the system suppressed it,
 // and whether the call succeeded at all.
 func cursorState() (visible, suppressed, ok bool) {

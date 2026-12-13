@@ -131,6 +131,36 @@ type CaptureRequest struct {
 	Frame bool
 }
 
+// Hold is what is pressed for the duration of a drag.
+//
+// It exists because "drag" is not always a mouse button. Holding the right button and
+// moving turns a camera in Genshin's editor; so does holding the middle button, where it
+// pans instead. A keyboard chord is the same shape of gesture, and modelling only buttons
+// would mean a second tool for the keyboard case.
+//
+// At most one of Button and Keys is set. Both empty is refused: a drag with nothing held
+// is a pointer movement, and mouse_move_relative already does that.
+type Hold struct {
+	// Button is "left", "right" or "middle".
+	Button MouseButton
+	// Keys is a chord to hold, e.g. "ctrl" or "shift+alt".
+	Keys string
+}
+
+// Empty reports whether the hold names nothing.
+func (h Hold) Empty() bool { return h.Button == "" && h.Keys == "" }
+
+// Describe renders the hold for a log or a reply.
+func (h Hold) Describe() string {
+	if h.Button != "" {
+		return string(h.Button) + " button"
+	}
+	if h.Keys != "" {
+		return h.Keys
+	}
+	return "nothing"
+}
+
 // WindowCaptureRequest is a capture of one window.
 type WindowCaptureRequest struct {
 	// ID is the window handle, from [Window.ID].
@@ -198,13 +228,25 @@ type Cursor struct {
 	// no pointer at all). It is separate from Visible because the two mean different
 	// things to a reader trying to work out why they cannot see it.
 	Suppressed bool
-	// Captured is a best-effort inference that an application has taken the pointer.
+	// Clipped reports that the pointer is confined to a smaller rectangle than the
+	// desktop — GetClipCursor's answer, which is a fact rather than an inference.
 	//
-	// It is inferred from position alone — the pointer sitting exactly on the centre
-	// of its monitor, which is where a captured pointer is pinned — and is therefore
-	// a hint, never a fact. Nothing is sent to test it: a probe would move the pointer,
-	// and a screenshot must not change what it is photographing.
-	Captured bool
+	// This is the reliable signal that an application has taken the pointer: it calls
+	// ClipCursor to stop the pointer leaving its window, and the system records that.
+	// A game that pins the pointer to the centre does this; a game that reads raw
+	// deltas without clipping does not, and its pointer moves freely.
+	Clipped bool
+	// ClipX, ClipY, ClipW, ClipH describe the confinement when Clipped is set.
+	ClipX, ClipY, ClipW, ClipH int
+	// Centred reports that the pointer sits on a monitor's centre pixel, which is where
+	// a pointer-pinning application parks it.
+	//
+	// This is only a hint and it is kept separate from Clipped on purpose: the two
+	// answer different questions. A pointer at the centre with no clip is a hand resting
+	// there; a pointer anywhere with a clip is an application holding it. Reporting one
+	// number for both is how the previous version said "not captured" for a pointer that
+	// was visibly pinned.
+	Centred bool
 }
 
 // Desktop is the OS surface the tools drive.
@@ -247,9 +289,11 @@ type Desktop interface {
 	// becomes a click where the pointer already was. It reports ErrDragIgnored when the
 	// pointer did not end up at the target.
 	DragFromTo(ctx context.Context, fromX, fromY, toX, toY int, button MouseButton, steps int) error
-	// DragRelative presses, moves by a delta, and releases. This is the form that works
-	// on a captured pointer.
-	DragRelative(ctx context.Context, dx, dy int, button MouseButton, steps int) error
+	// DragRelative holds something down, moves by a delta, and releases it.
+	//
+	// What is held is a Hold, not just a mouse button: a camera drag is a mouse button in
+	// one editor and a keyboard chord in another, and both are "press, move, release".
+	DragRelative(ctx context.Context, dx, dy int, hold Hold, steps int) error
 	// ScrollAt moves to a point and turns the wheel. A positive delta scrolls
 	// up (away from the user), matching the tool's documented sign.
 	ScrollAt(ctx context.Context, x, y, delta int) error

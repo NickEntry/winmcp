@@ -232,17 +232,60 @@ type MouseDragIn struct {
 	DX *int `json:"dx,omitempty" jsonschema:"relative form: horizontal pixels to drag. Use this when the target has captured the pointer (a 3D game): it ignores absolute positioning, so the absolute form silently does nothing there"`
 	DY *int `json:"dy,omitempty" jsonschema:"relative form: vertical pixels to drag"`
 
-	Button     string `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\""`
+	// Hold is what to press for the duration of the drag.
+	//
+	// It is separate from Button because a drag is a shape of gesture, not a mouse
+	// action: one editor turns the camera on the right button, another on the middle, and
+	// some want a keyboard chord held while the pointer moves.
+	Hold *HoldIn `json:"hold,omitempty" jsonschema:"what to hold during a relative drag: {button: \"right\"} or {keys: \"ctrl\"}. Omit for the left button"`
+
+	Button     string `json:"button,omitempty" jsonschema:"\"left\" (default), \"right\" or \"middle\". Shorthand for hold={button:...}; give hold instead when a chord is needed"`
 	CoordSpace string `json:"coord_space,omitempty" jsonschema:"\"model\" (default) or \"screen\""`
 	Monitor    *int   `json:"monitor_index,omitempty" jsonschema:"which monitor's screenshot the coordinates refer to"`
+}
+
+// HoldIn is what a drag presses.
+type HoldIn struct {
+	Button string `json:"button,omitempty" jsonschema:"\"left\", \"right\" or \"middle\""`
+	Keys   string `json:"keys,omitempty" jsonschema:"a key or chord to hold instead of a button, e.g. \"ctrl\" or \"shift+alt\""`
+}
+
+// resolveHold turns the two ways of naming what a drag presses into one.
+//
+// hold is the explicit form; button is the shorthand kept from before hold existed. Giving
+// both is refused rather than silently preferring one: they are two answers to the same
+// question, and a caller that gave both is confused about which is in effect.
+func resolveHold(h *HoldIn, shorthand string) (platform.Hold, error) {
+	if h != nil && shorthand != "" {
+		return platform.Hold{}, fmt.Errorf("give either hold or button, not both: they are two ways of naming what the drag presses")
+	}
+	if h != nil {
+		if h.Button != "" && h.Keys != "" {
+			return platform.Hold{}, fmt.Errorf("hold takes a button or keys, not both: holding a button and a chord at once is a different gesture")
+		}
+		if h.Button == "" && h.Keys == "" {
+			return platform.Hold{}, fmt.Errorf("hold is empty: give {button: \"right\"} or {keys: \"ctrl\"}, or omit it for the left button")
+		}
+		if h.Keys != "" {
+			return platform.Hold{Keys: h.Keys}, nil
+		}
+		return platform.Hold{Button: platform.MouseButton(h.Button)}, nil
+	}
+	if shorthand != "" {
+		return platform.Hold{Button: platform.MouseButton(shorthand)}, nil
+	}
+	// Omitted entirely: the left button, which is what a drag means by default.
+	return platform.Hold{Button: platform.ButtonLeft}, nil
 }
 
 // MouseDragOut reports the drag.
 type MouseDragOut struct {
 	// DX, DY and Relative are set for the relative form.
-	DX          int    `json:"dx,omitempty"`
-	DY          int    `json:"dy,omitempty"`
-	Relative    bool   `json:"relative,omitempty"`
+	DX       int  `json:"dx,omitempty"`
+	DY       int  `json:"dy,omitempty"`
+	Relative bool `json:"relative,omitempty"`
+	// Hold names what was pressed during a relative drag: "right button", "ctrl".
+	Hold        string `json:"hold,omitempty"`
 	FromScreenX int    `json:"from_screen_x"`
 	FromScreenY int    `json:"from_screen_y"`
 	ToScreenX   int    `json:"to_screen_x"`
@@ -273,23 +316,23 @@ func (s *Server) MouseDrag(ctx context.Context, _ *mcp.CallToolRequest, in Mouse
 		if dx == 0 && dy == 0 {
 			return nil, MouseDragOut{}, fmt.Errorf("dx and dy are both 0, which would drag nothing")
 		}
-		button := platform.MouseButton(in.Button)
-		if button == "" {
-			button = platform.ButtonLeft
+		hold, err := resolveHold(in.Hold, in.Button)
+		if err != nil {
+			return nil, MouseDragOut{}, err
 		}
 		target := s.describeTarget(ctx)
 		before, _ := s.Desktop.Cursor(ctx)
-		if err := s.Desktop.DragRelative(ctx, dx, dy, button, 0); err != nil {
+		if err := s.Desktop.DragRelative(ctx, dx, dy, hold, 0); err != nil {
 			return nil, MouseDragOut{}, err
 		}
 		after, _ := s.Desktop.Cursor(ctx)
-		s.Logf("mouse_drag relative d=(%d,%d) from=(%d,%d) to=(%d,%d) button=%s target=%q",
-			dx, dy, before.X, before.Y, after.X, after.Y, button, target)
+		s.Logf("mouse_drag relative d=(%d,%d) from=(%d,%d) to=(%d,%d) hold=%s target=%q",
+			dx, dy, before.X, before.Y, after.X, after.Y, hold.Describe(), target)
 		return nil, MouseDragOut{
 			DX: dx, DY: dy, Relative: true,
 			FromScreenX: before.X, FromScreenY: before.Y,
 			ToScreenX: after.X, ToScreenY: after.Y,
-			Button: string(button), Target: target,
+			Button: string(hold.Button), Hold: hold.Describe(), Target: target,
 		}, nil
 	}
 	fx, fy, _, err := s.resolve(in.FromX, in.FromY, in.CoordSpace, in.Monitor)

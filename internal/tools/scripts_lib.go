@@ -208,14 +208,21 @@ func ScriptLibraryPathFor(configPath string) string {
 	if configPath == "" {
 		return ""
 	}
-	dir := configPath
-	if i := strings.LastIndexAny(dir, `/\`); i >= 0 {
-		dir = dir[:i]
-	} else {
+	i := strings.LastIndexAny(configPath, `/\`)
+	if i < 0 {
 		return "winmcp-scripts.json"
 	}
+	dir := configPath[:i]
+	// Join with the separator the config path already uses.
+	//
+	// Hard-coding "/" produced "C:\Users\x\Downloads/winmcp-scripts.json" on Windows:
+	// valid, because Windows accepts both, but it is the kind of mixed path that breaks
+	// when someone pastes it into a command line or a config value that does not.
+	sep := configPath[i : i+1]
 	if dir == "" {
-		return "winmcp-scripts.json"
+		// A rooted path like "/winmcp.json": the separator IS the directory, so joining
+		// again would give "//".
+		return sep + "winmcp-scripts.json"
 	}
-	return dir + string([]byte{'/'}) + "winmcp-scripts.json"
+	return dir + sep + "winmcp-scripts.json"
 }

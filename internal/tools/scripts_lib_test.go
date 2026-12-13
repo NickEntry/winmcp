@@ -205,8 +205,12 @@ func TestScriptToolsWithoutALibrary(t *testing.T) {
 // still produce something usable rather than a bare filename in the current directory.
 func TestScriptLibraryPath(t *testing.T) {
 	cases := map[string]string{
-		`C:\Users\x\winmcp.json`: `C:\Users\x/winmcp-scripts.json`,
+		// The separator of the config path is kept: a Windows path must stay Windows.
+		// Hard-coding "/" produced "C:\\Users\\x/winmcp-scripts.json", which Windows
+		// accepts but which breaks wherever a path is not normalised.
+		`C:\Users\x\winmcp.json`: `C:\Users\x\winmcp-scripts.json`,
 		`/etc/winmcp.json`:       `/etc/winmcp-scripts.json`,
+		`/winmcp.json`:           `/winmcp-scripts.json`,
 		`winmcp.json`:            `winmcp-scripts.json`,
 		``:                       ``,
 	}

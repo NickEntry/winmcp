@@ -195,6 +195,14 @@ type release struct {
 }
 
 // fetchRelease asks GitHub for the latest release, or for a named tag.
+//
+// The API is used here rather than the release page's redirect, and the difference from
+// update_check is deliberate: this call needs the ASSET list — a URL and a size per
+// architecture — and the redirect carries only a tag. The check tool can answer from the
+// redirect; the installer cannot.
+//
+// The cost is the unauthenticated quota, which is why this is the tool a person runs
+// occasionally rather than the one a client polls.
 func fetchRelease(want string) (release, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", releaseRepo)
 	if want != "" {

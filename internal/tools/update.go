@@ -20,25 +20,17 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"winmcp/internal/pever"
 )
-
-// updateCheckTimeout bounds the network request. A person waiting for "is there an update"
-// should get an answer or a failure, not a hang.
-const updateCheckTimeout = 20 * time.Second
 
 // UpdateCheckIn has no parameters.
 type UpdateCheckIn struct{}
@@ -59,6 +51,10 @@ type UpdateCheckOut struct {
 	UpdaterFound bool `json:"updater_found"`
 	// UpdaterPath is where it was found.
 	UpdaterPath string `json:"updater_path,omitempty"`
+	// CheckedVia names the route that answered: "redirect" (the release page, no quota) or
+	// "api". It is reported because the two have different failure modes, and knowing
+	// which one ran makes a future failure explainable.
+	CheckedVia string `json:"checked_via,omitempty"`
 	// Note explains anything a caller needs to know, including a failed check.
 	Note string `json:"note,omitempty"`
 }
@@ -67,7 +63,7 @@ type UpdateCheckOut struct {
 func (s *Server) UpdateCheck(ctx context.Context, _ *mcp.CallToolRequest, _ UpdateCheckIn) (*mcp.CallToolResult, UpdateCheckOut, error) {
 	out := UpdateCheckOut{Current: s.Version}
 
-	latest, published, url, err := fetchLatestRelease(ctx)
+	rel, err := fetchLatestRelease(ctx)
 	if err != nil {
 		// A failed check is not a tool error: the answer is "could not find out", which is
 		// different from "you are up to date" and the note says so.
@@ -75,19 +71,20 @@ func (s *Server) UpdateCheck(ctx context.Context, _ *mcp.CallToolRequest, _ Upda
 		s.fillUpdater(&out)
 		return nil, out, nil
 	}
-	out.Latest = latest
-	out.PublishedAt = published
-	out.ReleaseURL = url
-	out.UpdateAvailable = pever.Compare(s.Version, latest) < 0
+	out.Latest = rel.Version
+	out.PublishedAt = rel.PublishedAt
+	out.ReleaseURL = rel.PageURL
+	out.CheckedVia = rel.Via
+	out.UpdateAvailable = pever.Compare(s.Version, rel.Version) < 0
 	s.fillUpdater(&out)
 
 	switch {
 	case out.UpdateAvailable && out.UpdaterFound:
-		out.Note = fmt.Sprintf("%s -> %s. Call update_apply with confirm=true to install it, or download it yourself from the release page.", s.Version, latest)
+		out.Note = fmt.Sprintf("%s -> %s. Call update_apply with confirm=true to install it, or download it yourself from the release page.", s.Version, rel.Version)
 	case out.UpdateAvailable && !out.UpdaterFound:
-		out.Note = fmt.Sprintf("%s -> %s, but update.exe was not found beside the server, so the install has to be done by hand from the release page.", s.Version, latest)
+		out.Note = fmt.Sprintf("%s -> %s, but update.exe was not found beside the server, so the install has to be done by hand from the release page.", s.Version, rel.Version)
 	case !out.UpdateAvailable:
-		out.Note = fmt.Sprintf("this build (%s) is the newest published (%s)", s.Version, latest)
+		out.Note = fmt.Sprintf("this build (%s) is the newest published (%s)", s.Version, rel.Version)
 	}
 	return nil, out, nil
 }
@@ -103,51 +100,6 @@ func (s *Server) fillUpdater(out *UpdateCheckOut) {
 		out.UpdaterFound = true
 		out.UpdaterPath = candidate
 	}
-}
-
-// fetchLatestRelease asks the GitHub API for the newest tag.
-func fetchLatestRelease(ctx context.Context) (version, published, url string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://api.github.com/repos/NickEntry/winmcp/releases/latest", nil)
-	if err != nil {
-		return "", "", "", err
-	}
-	// GitHub rejects a request with no User-Agent.
-	req.Header.Set("User-Agent", "winmcp")
-	req.Header.Set("Accept", "application/vnd.github+json")
-
-	client := &http.Client{Timeout: updateCheckTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		hint := ""
-		switch resp.StatusCode {
-		case http.StatusNotFound:
-			hint = " (no release found, or the repository is not public)"
-		case http.StatusForbidden:
-			hint = " (rate limited; try again later)"
-		}
-		return "", "", "", fmt.Errorf("HTTP %d%s", resp.StatusCode, hint)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", "", "", err
-	}
-	var payload struct {
-		TagName     string `json:"tag_name"`
-		HTMLURL     string `json:"html_url"`
-		PublishedAt string `json:"published_at"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", "", "", fmt.Errorf("the response is not valid JSON: %w", err)
-	}
-	if payload.TagName == "" {
-		return "", "", "", fmt.Errorf("the release has no tag, so there is no version to compare")
-	}
-	return strings.TrimPrefix(payload.TagName, "v"), payload.PublishedAt, payload.HTMLURL, nil
 }
 
 // UpdateApplyIn asks for the install to happen.

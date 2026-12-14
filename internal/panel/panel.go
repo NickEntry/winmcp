@@ -144,7 +144,17 @@ func (s *Server) Close() error {
 // CORS preflight, which a cross-site form cannot satisfy, and the Origin check
 // catches the rest. Neither is a substitute for being loopback-only; they are the
 // second lock on the same door.
+//
+// The Host check is what closes DNS rebinding. A page on evil.example can have its
+// name resolve to 127.0.0.1, and then its own origin and Host are the same string —
+// the Origin check passes because nothing about the request says "evil" except the
+// Host. Requiring the Host to be a loopback name means a rebinding request is
+// refused before it reaches a handler.
 func (s *Server) guard(w http.ResponseWriter, r *http.Request, needBody bool) bool {
+	if !isLoopbackHost(r.Host) {
+		http.Error(w, "refused: the Host header is not a loopback address", http.StatusForbidden)
+		return false
+	}
 	if needBody {
 		ct := r.Header.Get("Content-Type")
 		if !strings.HasPrefix(ct, "application/json") {
@@ -160,6 +170,21 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, needBody bool) bo
 		}
 	}
 	return true
+}
+
+// isLoopbackHost reports whether a Host header names this machine. The port is
+// ignored: the panel's own page reaches it as 127.0.0.1:<port>, localhost:<port>,
+// or [::1]:<port>, and those are the only spellings a person's browser uses.
+func isLoopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	switch strings.ToLower(strings.Trim(host, "[]")) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -369,13 +394,17 @@ func (s *Server) handleChord(w http.ResponseWriter, r *http.Request) {
 
 // handleScreenshot serves a live capture of the primary display.
 //
-// It is a GET with no body, so the cross-site guard for POSTs does not apply; what
-// protects it is the same thing that protects the rest of the panel — the listener
-// is loopback-only and the config refuses anything else. A page on the open web
-// cannot read the response because it cannot read across origins.
+// A GET has no body, but it still goes through the same guard: the Host check is
+// what stops a rebinding page from reading the screen, and the Origin check covers
+// an <img> or fetch() hosted elsewhere. A page on the open web cannot read the
+// response because it cannot read across origins — but a rebound origin is its own
+// origin, so the Host check is the one that matters here.
 func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.guard(w, r, false) {
 		return
 	}
 	// A person looking at this card is already at the machine; a 10 second ceiling

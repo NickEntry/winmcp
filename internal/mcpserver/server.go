@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -47,8 +48,9 @@ type Server struct {
 	opts Options
 
 	// authFailures counts rejected requests, so a person can see that something is
-	// knocking.
-	authFailures int
+	// knocking. Atomic because the handler goroutines bump it while a reader asks
+	// for the count from another goroutine.
+	authFailures atomic.Int64
 }
 
 // Handler wraps an MCP server in the auth check and the Streamable HTTP handler.
@@ -148,7 +150,7 @@ func Start(ctx context.Context, srv *mcp.Server, opts Options) (*Server, error) 
 	s := &Server{opts: opts}
 	mux := http.NewServeMux()
 	mux.Handle(opts.Path, Handler(srv, opts.Token, func() {
-		s.authFailures++
+		s.authFailures.Add(1)
 		opts.Logf("an MCP request was refused: missing or wrong token")
 	}))
 	// Anything else on this port is a wrong URL, not a wrong token; say so rather
@@ -327,7 +329,7 @@ func (s *Server) Close() error {
 }
 
 // AuthFailures reports how many requests were refused for a bad token.
-func (s *Server) AuthFailures() int { return s.authFailures }
+func (s *Server) AuthFailures() int { return int(s.authFailures.Load()) }
 
 // IsLoopback reports whether an address binds only this machine.
 func IsLoopback(addr string) bool {

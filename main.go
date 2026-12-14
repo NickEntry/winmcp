@@ -340,6 +340,14 @@ func run() error {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	// update_apply starts the updater and then asks the process to leave, because the
+	// updater cannot replace the image while it is running. Cancelling the root context
+	// is the same path Ctrl+C takes: the protocol loop returns, main's settle releases
+	// anything held, and the process exits.
+	server.RequestShutdown = func(reason string) {
+		logf("shutdown requested: %s", reason)
+		stopSignals()
+	}
 
 	ep := &endpoint{}
 	defer ep.close()
@@ -360,20 +368,21 @@ func run() error {
 
 	// ---- panel ----
 
-	var pnl *panel.Server
+	// The panel lives behind a lock because followPanel replaces it when the listen
+	// address changes, while this goroutine (and the banner) read it.
+	pnl := &panelSlot{}
 	if mgr.Settings().UIEnabled {
-		pnl = panel.New(panelBackend{mgr: mgr, srv: server, ep: ep, logf: logf}, version)
-		if err := pnl.Start(); err != nil {
+		p := panel.New(panelBackend{mgr: mgr, srv: server, ep: ep, logf: logf}, version)
+		if err := p.Start(); err != nil {
 			// A panel that cannot bind must not take the MCP session down with it:
 			// the stop still works from the keyboard, which is the part that matters.
 			fmt.Fprintf(os.Stderr, "winmcp %s (built %s): %v\n", version, buildStamp, err)
 			logf("control panel not started: %v", err)
-			pnl = nil
+		} else {
+			pnl.set(p)
 		}
 	}
-	if pnl != nil {
-		defer pnl.Close()
-	}
+	defer pnl.close()
 
 	// ---- watch the config file ----
 
@@ -383,7 +392,7 @@ func run() error {
 
 	// The panel follows a listen-address change by restarting on the new address.
 	// Everything else (chords, defaults) the manager applies itself.
-	go followPanel(mgr, &pnl, version, logf, server, ep, watchStop)
+	go followPanel(mgr, pnl, version, logf, server, ep, watchStop)
 	go followMCP(ctx, mgr, ep, srv, logf, watchStop)
 
 	go func() {
@@ -676,12 +685,49 @@ func (p panelBackend) Capabilities() any {
 
 func (p panelBackend) Logf(format string, args ...any) { p.logf(format, args...) }
 
+// panelSlot holds the live panel behind a lock. followPanel replaces the server when
+// the listen address changes, while the main goroutine and the banner read it; a bare
+// pointer shared between the two is a data race and the replaced server was never
+// closed by anything.
+type panelSlot struct {
+	mu  sync.Mutex
+	srv *panel.Server
+}
+
+func (p *panelSlot) get() *panel.Server {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.srv
+}
+
+// set installs a new panel (or nil), closing the one it replaces.
+func (p *panelSlot) set(s *panel.Server) {
+	p.mu.Lock()
+	old := p.srv
+	p.srv = s
+	p.mu.Unlock()
+	if old != nil && old != s {
+		old.Close()
+	}
+}
+
+func (p *panelSlot) close() { p.set(nil) }
+
+// Addr reports the address the live panel is listening on, or "" when there is none.
+// It is what the banner and the resident mode read.
+func (p *panelSlot) Addr() string {
+	if s := p.get(); s != nil {
+		return s.Addr()
+	}
+	return ""
+}
+
 // followPanel restarts the control panel when its listen address changes, and
 // starts or stops it when ui.enabled is flipped.
 //
 // The address is the one setting the manager cannot apply in place: an http.Server
 // cannot move to a new listener, so the old one is shut down and a new one opened.
-func followPanel(mgr *manager.Manager, pnl **panel.Server, version string, logf func(string, ...any), srvForPanel *tools.Server, ep *endpoint, stop <-chan struct{}) {
+func followPanel(mgr *manager.Manager, pnl *panelSlot, version string, logf func(string, ...any), srvForPanel *tools.Server, ep *endpoint, stop <-chan struct{}) {
 	for {
 		select {
 		case <-stop:
@@ -690,17 +736,16 @@ func followPanel(mgr *manager.Manager, pnl **panel.Server, version string, logf 
 		}
 		sett := mgr.Settings()
 		current := ""
-		if *pnl != nil {
-			current = (*pnl).Addr()
+		if cur := pnl.get(); cur != nil {
+			current = cur.Addr()
 		}
 		want := ""
 		if sett.UIEnabled {
 			want = sett.UIListen
 		}
 		if want == "" {
-			if *pnl != nil {
-				(*pnl).Close()
-				*pnl = nil
+			if pnl.get() != nil {
+				pnl.set(nil)
 				logf("control panel stopped")
 			}
 			continue
@@ -708,16 +753,13 @@ func followPanel(mgr *manager.Manager, pnl **panel.Server, version string, logf 
 		if current != "" && sameListen(current, want) {
 			continue
 		}
-		if *pnl != nil {
-			(*pnl).Close()
-			*pnl = nil
-		}
+		pnl.set(nil)
 		p := panel.New(panelBackend{mgr: mgr, srv: srvForPanel, ep: ep, logf: logf}, version)
 		if err := p.Start(); err != nil {
 			logf("control panel could not restart on %s: %v", want, err)
 			continue
 		}
-		*pnl = p
+		pnl.set(p)
 		logf("control panel moved to %s", p.Addr())
 	}
 }

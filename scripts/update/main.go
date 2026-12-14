@@ -53,6 +53,14 @@ const releaseRepo = "NickEntry/winmcp"
 // is worse than a fast failure they can retry.
 const httpTimeout = 60 * time.Second
 
+// maxExeSize is the largest winmcp.exe accepted from a release zip.
+const maxExeSize = 128 << 20
+
+// replaceRetryTimeout bounds how long the swap waits for the running server to let go
+// of its image. The server exits about a second after it starts the updater; a few
+// seconds past that covers a slow exit and a virus scanner holding the file.
+const replaceRetryTimeout = 15 * time.Second
+
 func main() {
 	var (
 		target  = flag.String("target", "", "path to the winmcp.exe to update; default is beside this program")
@@ -314,10 +322,17 @@ func extractExe(zipData []byte) ([]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("opening %s in the zip: %w", f.Name, err)
 			}
-			exe, err = io.ReadAll(io.LimitReader(rc, 128<<20))
+			// One byte past the cap: a read that stops exactly at the limit cannot
+			// tell "the file is exactly this big" from "there is more". A truncated
+			// exe passes only when the zip carries no checksum, so it has to be an
+			// error rather than a silent cut.
+			exe, err = io.ReadAll(io.LimitReader(rc, maxExeSize+1))
 			rc.Close()
 			if err != nil {
 				return nil, fmt.Errorf("reading %s from the zip: %w", f.Name, err)
+			}
+			if int64(len(exe)) > maxExeSize {
+				return nil, fmt.Errorf("%s in the zip is larger than %d MB; refusing to install it", f.Name, maxExeSize>>20)
 			}
 		case strings.EqualFold(base, "winmcp.exe.sha256"):
 			rc, err := f.Open()
@@ -409,19 +424,53 @@ func replaceExecutable(target string, data []byte) error {
 	}
 
 	// Move the current one aside. If this fails the target is still intact.
-	os.Remove(oldPath)
-	if err := os.Rename(target, oldPath); err != nil {
+	//
+	// A previous .old that is not a regular file is a mistake by a person or a tool,
+	// and os.Remove would happily delete an empty directory there and carry on; say
+	// so instead, the same way the .new obstacle above is reported.
+	if st, err := os.Lstat(oldPath); err == nil {
+		if !st.Mode().IsRegular() {
+			os.Remove(newPath)
+			return fmt.Errorf("%s exists and is not a regular file (mode %s); move it aside and retry", oldPath, st.Mode())
+		}
+		if err := os.Remove(oldPath); err != nil {
+			os.Remove(newPath)
+			return fmt.Errorf("removing the previous %s: %w", oldPath, err)
+		}
+	}
+	// The rename may hit a sharing violation while the old process is still on its way
+	// out, so it retries for a few seconds instead of failing on the first attempt.
+	if err := renameWithRetry(target, oldPath, replaceRetryTimeout); err != nil {
 		os.Remove(newPath)
 		return fmt.Errorf("moving the current executable aside: %w (it may be running: close winmcp and try again)", err)
 	}
-	if err := os.Rename(newPath, target); err != nil {
+	if err := renameWithRetry(newPath, target, replaceRetryTimeout); err != nil {
 		// Put the old one back: leaving no executable at all is worse than leaving the
 		// old version.
-		if rerr := os.Rename(oldPath, target); rerr != nil {
+		if rerr := renameWithRetry(oldPath, target, replaceRetryTimeout); rerr != nil {
 			return fmt.Errorf("the new executable could not be moved into place (%w) AND the old one could not be restored (%v); the previous version is at %s", err, rerr, oldPath)
 		}
 		os.Remove(newPath)
 		return fmt.Errorf("moving the new executable into place: %w (the previous version was restored)", err)
 	}
 	return nil
+}
+
+// renameWithRetry moves src to dst, retrying until timeout has passed.
+//
+// Windows refuses a rename while a handle still holds the file; the server that
+// started this updater exits a moment after its tool call returns, so the first
+// attempts can land before that. Retrying turns the race into a short wait.
+func renameWithRetry(src, dst string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }

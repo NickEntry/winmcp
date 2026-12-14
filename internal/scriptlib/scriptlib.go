@@ -76,23 +76,31 @@ func Open(path string) *Store {
 func (s *Store) Path() string { return s.path }
 
 // load reads the file if it has not been read yet.
+//
+// "Loaded" is only set once the read actually succeeded. Setting it first meant a
+// transient read failure — on Windows, an antivirus or indexer holding the file for
+// a moment is enough — left the store believing it had read an empty library; the
+// next save then wrote that empty map back and the person's scripts were gone. A
+// failure is retried on the next call instead.
 func (s *Store) load() error {
 	if s.loaded {
 		return nil
 	}
-	s.loaded = true
 	if s.path == "" {
+		s.loaded = true
 		return nil
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// A missing library is an empty one, not an error: the first save creates it.
+			s.loaded = true
 			return nil
 		}
 		return fmt.Errorf("reading the script library: %w", err)
 	}
 	if len(data) == 0 {
+		s.loaded = true
 		return nil
 	}
 	var file struct {
@@ -107,6 +115,7 @@ func (s *Store) load() error {
 		sc := file.Scripts[i]
 		s.scripts[sc.Name] = &sc
 	}
+	s.loaded = true
 	return nil
 }
 
@@ -177,21 +186,27 @@ func (s *Store) Save(name, description string, steps []script.Step) (Saved, erro
 
 	now := time.Now().Format(time.RFC3339)
 	sc := &Saved{Name: name, Description: description, Steps: steps, SavedAt: now}
-	if prev, ok := s.scripts[name]; ok {
+	prev, existed := s.scripts[name]
+	if existed {
 		// Overwriting keeps the original save time and the run count: those describe the
 		// script, not this particular edit of it.
 		sc.SavedAt = prev.SavedAt
 		sc.Runs = prev.Runs
 		sc.UpdatedAt = now
 	}
-	if _, exists := s.scripts[name]; !exists && len(s.scripts) >= MaxScripts {
+	if !existed && len(s.scripts) >= MaxScripts {
 		return Saved{}, fmt.Errorf("the library already holds %d scripts; delete one before saving another", MaxScripts)
 	}
 	s.scripts[name] = sc
 	if err := s.flush(); err != nil {
 		// The in-memory copy is rolled back so a failed write does not leave the store
-		// claiming a script that is not on disk.
-		delete(s.scripts, name)
+		// claiming a script that is not on disk. An overwrite restores the version that
+		// was there before: dropping it would make the next flush delete the original.
+		if existed {
+			s.scripts[name] = prev
+		} else {
+			delete(s.scripts, name)
+		}
 		return Saved{}, err
 	}
 	return *sc, nil

@@ -535,3 +535,64 @@ func TestPageHasPreviewCard(t *testing.T) {
 		}
 	}
 }
+
+// A rebinding page reaches the panel with its own name in Host, and its origin
+// equals that Host — so the Origin check alone lets it through. The Host check is
+// what refuses it, on every endpoint including the screenshot.
+func TestGuardsRejectForeignHost(t *testing.T) {
+	be, ts := newTestPanel(t)
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/state", nil)
+	req.Host = "evil.example:8790"
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("foreign Host on /api/state = %d, want 403", res.StatusCode)
+	}
+
+	// Same Host, but the Origin also claims to be the same name: the exact shape a
+	// DNS-rebound page sends. Must still be refused.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/resume", strings.NewReader("{}"))
+	req.Host = "evil.example:8790"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://evil.example:8790")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("rebound-origin post = %d, want 403", res.StatusCode)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/screenshot.png", nil)
+	req.Host = "evil.example:8790"
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("foreign Host on the screenshot = %d, want 403", res.StatusCode)
+	}
+	if be.state.Stopped() {
+		t.Error("a foreign-host request engaged the stop")
+	}
+}
+
+// The panel's own spellings — 127.0.0.1, localhost, [::1] — must still pass.
+func TestGuardsAcceptLoopbackHostSpellings(t *testing.T) {
+	for _, host := range []string{"127.0.0.1:8790", "localhost:8790", "[::1]:8790"} {
+		if !isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"evil.example", "192.168.1.10:8790", "", "127.0.0.2:8790"} {
+		if isLoopbackHost(host) {
+			t.Errorf("isLoopbackHost(%q) = true, want false", host)
+		}
+	}
+}

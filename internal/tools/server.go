@@ -112,6 +112,12 @@ type Server struct {
 	// rather than comparing against "dev".
 	Version string
 
+	// RequestShutdown asks the process to exit cleanly. update_apply sets it: the
+	// updater cannot replace a locked image until this process is gone, so the tool
+	// that starts the updater has to be the one that ends the server. Nil means the
+	// process has no clean way out, and update_apply says so rather than pretending.
+	RequestShutdown func(reason string)
+
 	// Scripts is the saved-script library. Nil means the feature is off, which is what a
 	// build without a config path looks like.
 	Scripts *scriptlib.Store
@@ -899,9 +905,11 @@ state 取值：running | done | failed | aborted。
 **这个操作会结束当前服务。** 因为 Windows 不允许覆盖正在运行的 exe，所以流程是：启动 update.exe → 本进程退出 → update.exe 等文件释放 → 换掉 → （可选）启动新版。
 
 必读的坑：
+- **急停期间会被拒绝**：换掉 exe 意味着进程结束，急停状态也跟着没了，所以急停按着的时候不能调用。
 - 旧的 exe 会保留成 winmcp.exe.old，出问题可以换回去。
 - 要求 update.exe 和 winmcp.exe 在同一个目录。不在就报错，让你手动下载。
-- 装到 Program Files 这类需要管理员权限的目录时，update.exe 也得是管理员运行。`,
+- 装到 Program Files 这类需要管理员权限的目录时，update.exe 也得是管理员运行。
+- 调用后本进程约一秒内退出，MCP 连接会断；换文件需要一两秒，update.exe 会重试等文件释放。`,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 	}, s.UpdateApply)
 
@@ -1667,7 +1675,7 @@ func (s *Server) Capabilities(ctx context.Context, _ *mcp.CallToolRequest, _ Cap
 		},
 		Emergency: EmergencyCaps{
 			Engaged:      snap.Stopped,
-			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run"},
+			RefusedTools: []string{"mouse_move", "mouse_move_relative", "mouse_click", "mouse_drag", "mouse_scroll", "mouse_down", "type_text", "press_key", "key_down", "script_run", "update_apply"},
 			AllowedTools: []string{"screenshot", "list_monitors", "get_cursor", "key_up", "keys_held", "mouse_up", "script_status", "script_abort", "emergency_status", "emergency_resume", "capabilities", "unexpected_inputs", "list_windows", "screenshot_window", "script_list", "script_get", "script_frames", "update_check"},
 			MixedTools: map[string]string{
 				"alt_tab": "action=open and action=next are refused while stopped, because they change what the next keypress does; " +

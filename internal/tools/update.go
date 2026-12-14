@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -119,7 +120,14 @@ type UpdateApplyOut struct {
 }
 
 // UpdateApply launches the updater against this executable.
+//
+// The stop check comes first: replacing the binary ends this process, and a process
+// that ends takes its in-memory stop state with it. While the stop is engaged the AI
+// has no business restarting the server.
 func (s *Server) UpdateApply(ctx context.Context, _ *mcp.CallToolRequest, in UpdateApplyIn) (*mcp.CallToolResult, UpdateApplyOut, error) {
+	if err := s.writeGuard("update_apply"); err != nil {
+		return nil, UpdateApplyOut{}, err
+	}
 	if !in.Confirm {
 		return nil, UpdateApplyOut{}, fmt.Errorf(
 			"refusing to replace the running executable without confirm=true. " +
@@ -157,12 +165,32 @@ func (s *Server) UpdateApply(ctx context.Context, _ *mcp.CallToolRequest, in Upd
 	}
 
 	s.Logf("update_apply started %s %v", updater, args)
+
+	// The updater cannot replace the running image until this process is gone, so the
+	// server has to actually exit — the tool description promises it, and without it
+	// the swap waits forever and restart=true starts a second copy that cannot bind
+	// the hotkeys the first one still holds. The response is sent first: the delay
+	// gives the client a moment to receive the result before the transport closes.
+	// A process that has no shutdown hook (a test server, an embedded use) is told so
+	// rather than left believing something will happen.
+	note := "the updater is running. This server will stop so its file can be replaced; " +
+		"if restart was requested the new version starts in its place. " +
+		"The previous binary is kept as winmcp.exe.old until the next update."
+	if s.RequestShutdown != nil {
+		go func() {
+			time.Sleep(750 * time.Millisecond)
+			s.RequestShutdown("update_apply")
+		}()
+	} else {
+		note = "the updater is running, but this process has no shutdown hook, so it will keep " +
+			"holding winmcp.exe. The updater retries the swap for a short while; quit the server " +
+			"to let it finish. The previous binary is kept as winmcp.exe.old until the next update."
+	}
+
 	out := UpdateApplyOut{
 		Started: true,
 		Command: updater + " " + strings.Join(args, " "),
-		Note: "the updater is running. This server will stop so its file can be replaced; " +
-			"if restart was requested the new version starts in its place. " +
-			"The previous binary is kept as winmcp.exe.old until the next update.",
+		Note:    note,
 	}
 	return nil, out, nil
 }

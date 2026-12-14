@@ -6,6 +6,7 @@ package scriptlib
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,5 +272,58 @@ func TestNameLengthIsBounded(t *testing.T) {
 	tooLong := strings.Repeat("x", 65)
 	if _, err := s.Save(tooLong, "", testSteps()); err == nil {
 		t.Error("a 65-character name was accepted")
+	}
+}
+
+// A read failure must not mark the store as loaded. When it did, the next call
+// returned an empty library and the next save wrote that empty map back — the
+// person's scripts were gone with no error pointing at why.
+func TestReadFailureIsRetriedNotRemembered(t *testing.T) {
+	// A directory where the library file should be makes ReadFile fail in a way
+	// that is not "missing".
+	path := filepath.Join(t.TempDir(), "scripts.json")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := Open(path)
+	if _, err := s.Get("anything"); err == nil {
+		t.Fatal("a read over a directory reported success")
+	}
+	// The second call must still report the read failure, not ErrNotFound: the old
+	// code had marked itself loaded and answered from an empty map.
+	_, err := s.Get("anything")
+	if err == nil {
+		t.Fatal("the second read reported success")
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Errorf("the second read said not-found instead of naming the read failure: %v", err)
+	}
+	if !strings.Contains(err.Error(), "reading the script library") {
+		t.Errorf("the error does not name the read failure: %v", err)
+	}
+}
+
+// A save that fails to reach disk must leave the previous version in memory. The old
+// rollback deleted the name unconditionally, so an overwrite that failed to flush
+// took the original with it in memory — and the next flush would take it on disk.
+func TestFailedOverwriteKeepsPreviousInStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "scripts.json")
+	s := Open(path)
+	if _, err := s.Save("walk", "first", testSteps()); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	// Block the temporary path so the flush fails.
+	if err := os.Mkdir(path+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Save("walk", "second", testSteps()); err == nil {
+		t.Fatal("a save whose flush failed reported success")
+	}
+	got, err := s.Get("walk")
+	if err != nil {
+		t.Fatalf("the original vanished from the store after a failed overwrite: %v", err)
+	}
+	if got.Description != "first" {
+		t.Errorf("description = %q, want %q", got.Description, "first")
 	}
 }

@@ -216,3 +216,31 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// A .old that is a directory must stop the update, not be removed. os.Remove
+// succeeds on an empty directory, and the old code silently cleared the obstacle
+// and carried on with the swap.
+func TestReplaceRefusesNonRegularOld(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "winmcp.exe")
+	if err := os.WriteFile(target, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target+".old", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replaceExecutable(target, []byte("NEW")); err == nil {
+		t.Fatal("the replacement reported success with a directory at the .old path")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("the target disappeared after the refusal: %v", err)
+	}
+	if string(got) != "OLD" {
+		t.Errorf("a refused replace changed the target: %q", got)
+	}
+	if _, err := os.Stat(target + ".old"); err != nil {
+		t.Errorf("the directory at the .old path was removed: %v", err)
+	}
+}

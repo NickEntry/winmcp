@@ -29,3 +29,26 @@ func TestUpdateApplyRequiresConfirm(t *testing.T) {
 		t.Fatalf("update_apply without confirm returned %v", err)
 	}
 }
+
+// A build already at (or past) the newest release must not hand over to the
+// updater: the updater would do nothing, but the shutdown hook would still end
+// the server.
+func TestShouldInstallComparesVersions(t *testing.T) {
+	if install, _ := shouldInstall("1.16.2", "1.16.2"); install {
+		t.Error("the newest version wants to install itself")
+	}
+	if install, _ := shouldInstall("1.17.0", "1.16.2"); install {
+		t.Error("a newer build wants to install an older release")
+	}
+	if install, _ := shouldInstall("1.16.1", "1.16.2"); !install {
+		t.Error("an older build does not want to install the newer release")
+	}
+	if install, _ := shouldInstall("1.16.2", ""); install {
+		t.Error("an empty latest version wants to install")
+	}
+	// A build with no version resource reads as "dev", which compares as older than
+	// any numbered release: it can still install.
+	if install, _ := shouldInstall("dev", "1.16.2"); !install {
+		t.Error("a dev build does not want to install a release")
+	}
+}

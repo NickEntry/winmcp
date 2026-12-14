@@ -139,6 +139,28 @@ func (s *Server) UpdateApply(ctx context.Context, _ *mcp.CallToolRequest, in Upd
 		return nil, UpdateApplyOut{}, fmt.Errorf("self-update only applies on Windows")
 	}
 
+	// A build that is already at the newest release has nothing to install. The
+	// updater would compare, print "already up to date" and exit without touching
+	// the file — but the shutdown hook below would still end the server (and start
+	// a new copy if restart was asked). So the comparison happens first, with the
+	// same answer update_check gives, and nothing is started when there is nothing
+	// to do.
+	//
+	// An empty Version means this process was not told what it is (tests, embedded
+	// use); there is nothing to compare against, so the updater's own check decides.
+	if s.Version != "" {
+		rel, err := fetchLatestRelease(ctx)
+		if err != nil {
+			return nil, UpdateApplyOut{}, fmt.Errorf(
+				"could not check which version is published, so the updater was not started "+
+					"(it needs the same answer, and its output cannot be seen from here): %w", err)
+		}
+		if install, why := shouldInstall(s.Version, rel.Version); !install {
+			s.Logf("update_apply: nothing to install: %s", why)
+			return nil, UpdateApplyOut{Started: false, Note: why}, nil
+		}
+	}
+
 	self, err := os.Executable()
 	if err != nil {
 		return nil, UpdateApplyOut{}, fmt.Errorf("cannot locate this executable: %w", err)
@@ -193,4 +215,23 @@ func (s *Server) UpdateApply(ctx context.Context, _ *mcp.CallToolRequest, in Upd
 		Note:    note,
 	}
 	return nil, out, nil
+}
+
+// shouldInstall compares the running build with the published release and reports
+// whether the updater has anything to do. When it does not, the second return is the
+// sentence the caller hands back.
+//
+// The comparison is pever.Compare — the same one update_check uses and the same one
+// the updater itself runs on the file's version resource — so the three cannot
+// disagree about what "newest" means.
+func shouldInstall(current, latest string) (bool, string) {
+	switch cmp := pever.Compare(current, latest); {
+	case latest == "":
+		return false, fmt.Sprintf("the release page named no version, so nothing was started; this build (%s) is unchanged", current)
+	case cmp == 0:
+		return false, fmt.Sprintf("this build (%s) is already the newest published release — nothing to install, and the server keeps running", current)
+	case cmp > 0:
+		return false, fmt.Sprintf("this build (%s) is newer than the newest published release (%s) — nothing to install, and the server keeps running", current, latest)
+	}
+	return true, ""
 }

@@ -905,7 +905,9 @@ state 取值：running | done | failed | aborted。
 **这个操作会结束当前服务。** 因为 Windows 不允许覆盖正在运行的 exe，所以流程是：启动 update.exe → 本进程退出 → update.exe 等文件释放 → 换掉 → （可选）启动新版。
 
 必读的坑：
+- **已经是最新（或比最新还新）时什么都不会做**：不会启动 update.exe，进程不退出，started=false，note 说明原因。只有真的存在更新版本才会换。
 - **急停期间会被拒绝**：换掉 exe 意味着进程结束，急停状态也跟着没了，所以急停按着的时候不能调用。
+- 启动前会先查一次最新版本；查不到就不启动，报错说明原因，不会去关服务。
 - 旧的 exe 会保留成 winmcp.exe.old，出问题可以换回去。
 - 要求 update.exe 和 winmcp.exe 在同一个目录。不在就报错，让你手动下载。
 - 装到 Program Files 这类需要管理员权限的目录时，update.exe 也得是管理员运行。
